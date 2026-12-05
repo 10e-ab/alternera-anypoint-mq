@@ -1,0 +1,9 @@
+/_build/
+/deps/
+/doc/
+/cover/
+/tmp/
+erl_crash.dump
+*.ez
+/alternera_plugin_anypoint_mq-*.tar
+/mix.lock

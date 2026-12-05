@@ -1,0 +1,173 @@
+[[anypoint-mq-plugin]]
+== Anypoint MQ
+
+This package holds the Anypoint MQ step plugin
+(`Plugins.AnypointMq`), the calls it makes to the broker's REST API
+(`AnypointMq.Broker`), its message source for a source trigger
+(`AnypointMq.Source`), what the two share about the API
+(`AnypointMq.Wire`: the broker URL's check, a path segment's encoding and
+its 256-byte limit, the auth profile's token, reading and decoding an
+answer) and its editor (`AnypointMq.Editor`, a LiveComponent on the
+editor contract). It depends on the SDK, the editor
+contract and Jason, and calls nothing of the proxy: the broker call goes
+through `Provisional.Outbound`, the token through
+`Provisional.Credentials`.
+
+An `anypoint_mq` step is a `call/3` plugin (<<plugin-sdk>>), `use
+Alternera.Plugin` with `directional`, `stoppable`, `run_in_task` and
+`exchange`, and `side_effect?/0` true. Its `"operation"` is one of
+`publish`, `consume`, `ack` and `nack`; `init/1` refuses a key that
+belongs to another operation (`operation_keys/1`), so a step carries only
+what it uses. `broker_url`, `organization_id` and `environment_id` are
+the step's only `configurable` fields: a Configuration step's
+`plugins.anypoint_mq` fills them, and `init/1` accepts each empty. A
+literal `broker_url` is checked by `Broker.check_url/1` (http or https,
+a host, no query or fragment, a trailing `/` trimmed); one holding a
+reference is checked when it is resolved. `proxy_user_id` is a UUID, the
+proxy user the call goes out as. The numeric fields are checked against
+`range/1`: `polling_time_ms` 0 to 20000, `batch_size` 1 to 10,
+`lock_ttl_ms` 1000 to 86400000, `delivery_delay_ms` 0 to 900000, the
+broker's own limits. A publish without `source` reads its side's own
+body (`Location.own_body(Location.phase_side(dir))`), which
+`signature/2` adds as a read so that the step runs in the body phase.
+
+`call/3` defers while the step is provisional, returns
+`Broker.would_call/3` on a dry run (`would_call` as `"METHOD url"`,
+`as_proxy_user_id`, `fingerprint`, `call`; nothing is sent), and
+otherwise `Broker.run/3`: build the call, send it, settle the answer.
+The base URL is `<broker_url>/organizations/<org>/environments/<env>`,
+each part resolved with `Inputs.resolve/2` and each path segment
+URI-encoded, the destination and message ids likewise; a part that
+resolves to nothing is `invalid_config`. The calls:
+
+* publish: `PUT …/destinations/<d>/messages/<id>` with
+  `{"headers": {messageId, messageGroupId, deliveryDelay}, "properties",
+  "body"}`. The id is the step's, else a new UUID v4. The body is the
+  source's text, or the JSON of a value that is not a binary. A
+  `Content-Type` property is added from `context.content_type` for a
+  whole-body source, `application/json` for an encoded value, unless the
+  step's properties name one.
+* consume: `GET …/destinations/<d>/messages?pollingTime&batchSize&lockTtl`,
+  `pollingTime` cut to the step's time left less 1500 ms, so the poll ends
+  before the step's timeout does. 204, or an empty body, is no message;
+  an answer that is not a JSON array of objects whose `headers` carry a
+  `messageId` and a `lockId` is `invalid_response`. The call reads up to
+  `Wire.receive_cap/0` of the answer (see the source's receive below);
+  past it the step fails `response_too_large`, its message naming
+  `batch_size` to lower (`Broker.too_large/2`).
+* ack: `DELETE …/messages/<id>` with `{"lockId"}`.
+* nack: `DELETE …/messages/<id>/locks/<lockId>`.
+
+`send_call` asks `Provisional.Credentials.for_call/3` for the token of
+the auth profile that matches the call's URL and sends the call through
+`Provisional.Outbound.call/3` as `{:proxy_user, proxy_user_id}`, with
+`redact_credentials?: true` so the recorded call shows `[REDACTED]` in
+place of the token, and the time the step has left less
+`call_reserve_ms/1` (500 ms, or a tenth of what is left when that is
+less). No token is `auth_failed` and nothing is sent. A 401 asks once
+more with `renew:` the rejected value, as the Request step does
+(xref:plugins.adoc#request-plugin[Request]), and sends again. The answer's
+body is read whole (`Body.wrap/1`, `Body.read/1`) and released.
+
+Every template of the step is `secrecy: :plain`, the properties' values
+included: each goes into the URL or the message, which the broker keeps
+and hands to its consumers, and the broker's credentials come from the
+auth profile. The call's `references` (`SecretParts.of_call/4`) are the
+URL's templates joined, and as its source the publish's `source`, or,
+when a message id, group, lock id or property value holds a `${…}`, a
+location kind of no exchange part (`%{in: :templates}`), which
+`of_call/4` counts as able to carry a stamped reference into the body.
+
+A status outside 2xx is `http_status` with the start of the answer; an
+ack, nack or publish answered `{"status": "failure"}` is `mq_failure`.
+A consume makes each message `%{"message_id", "lock_id", "body",
+"properties", "headers", "delivery_count", "created"}`, plus `"json"`
+when the body decodes to a map or a list, and outputs `messages`,
+`message` (the first), `count` and `status`. With none it returns
+`{:return, nil, summary}` when `when_empty` is `return` (the default),
+so the execution still shows the poll's call: the
+pipeline ends with no answer body, which a pipeline trigger counts as
+an empty run (xref:index.adoc#pipeline-triggers[Pipeline triggers]).
+With `ack: immediate` the step acknowledges the batch at once with
+`DELETE …/destinations/<d>/messages` and `[{messageId, lockId}]`, and a
+`failure` in that answer is `mq_failure`.
+
+The summary carries `operation`, `destination`, `base`, `status`,
+`calls`, `outbound_us` and `fingerprint`; `record` is built only when the
+step is played from the preview. The fingerprint leaves out a generated
+message id and the polling time, so a played consume or publish matches
+the step after either changes. The step has no consumer loop of its
+own: a continuous trigger runs its pipeline again as soon as a run
+ends, and the long poll is what keeps an idle consumer from spinning.
+
+`PluginRegistry.proxy_user_plugin_ids/0` lists every plugin whose schema
+has a `proxy_user_id` field, so `ValidateSections`, `Exporter` and
+`Importer` check, name and re-point this step's proxy user as they do a
+Request step's.
+
+[[anypoint-mq-source]]
+=== The message source
+
+`Plugins.AnypointMq.source/0` answers `AnypointMq.Source`, a
+`Provisional.Source` (xref:index.adoc#source-triggers[Source triggers]).
+Its settings are `broker_url`, `organization_id`, `environment_id` and
+`destination`, all required; a literal `broker_url` is checked by
+`Wire.check_url/1` and one holding `{{`, a tenant variable, when the
+source opens, as each path segment is checked again then against the
+256-byte limit. Its capabilities are `max_batch` 10, `max_wait_ms`
+20 000 and `max_hold_ms` 43 200 000: a receive's `lockTtl` takes 24
+hours, but a lock change takes 12, and the runner counts a retry's delay
+within `max_hold_ms` (`Verdict.of/3`).
+
+`open/2` builds
+`<broker_url>/organizations/<org>/environments/<env>/destinations/<d>/messages`.
+A receive is `GET` on it with `pollingTime` (at most 20 000 ms),
+`batchSize` (at most 10) and `lockTtl` (at most `max_hold_ms`), its call
+given the wait and 5 000 ms more; `204` or an empty answer is none.
+The broker takes a message of up to 10 MB, and escaped in the JSON
+answer its text can take up to three times that (a `"` or `\` doubles,
+a character written as `\uXXXX` triples), so a batch can pass the
+16 MiB an outbound call reads by default
+(`Outbound.max_response_bytes/0`). The call's `cap` is
+`Wire.receive_cap/0` whatever the batch: room for one such message,
+30 MiB plus 80 KiB for its headers and the answer's own JSON. Sized for
+a batch it would be about 300 MiB, read whole and decoded in memory. A
+larger answer fails `response_too_large`: the runner counts a failed
+poll and asks for fewer messages from then on
+(xref:index.adoc#source-triggers[Source triggers]), and the messages the
+broker locked for it come back when their locks lapse. A
+message's `id` is `headers.messageId`, its `handle` `%{"message_id",
+"lock_id"}`, its `body` the body as text (`Wire.body_text/1`), its
+attributes the `properties`, each value as text (JSON for a list or an
+object), `receive_count` the `deliveryCount` and `sent_at` the `created`
+header, an HTTP date or epoch milliseconds (`Source.sent_at/1`).
+
+`settle/2` groups the verdicts, ten entries a call: `:ack` is
+`DELETE …/messages` with `[{messageId, lockId}]`; `{:retry, delay}` with a
+delay above 0 is `PATCH …/messages/locks` with `[{messageId, lockId,
+ttl}]`, the delay in whole seconds rounded up, 1 to 43 200, as the API
+documents the field (a receive's `lockTtl` is in milliseconds; the lock
+change has not been tried against a broker); `{:retry, 0}` and `:reject`
+are `DELETE …/messages/locks`, which releases the lock at once. The
+runner settles a reject as a retry with a delay (`Verdict.settle_as/4`),
+so a rejected message's lock is changed too. An answer that is a list
+settles each entry by the `status` of the row naming it, `failure` being
+`mq_failure`: the row with its `messageId` and `lockId`, else one that
+gives only either (a message can be held under two locks once one has
+lapsed). An entry no row names settles as the 2xx alone, unless the list
+names a failure, when it is `invalid_response`; a row that is not an
+object is passed over. An answer that is one object (the ack and nack
+batches are documented to answer so) settles every entry by its
+`status`; an empty one settles them all. A status outside 2xx, or a call
+that fails, answers its failure for every entry of the call.
+
+Each call takes the token of the tenant's auth profile for the broker's
+host (`Wire.token/3`, `Credentials.for_call/3` with the source's context,
+whose tenant the host reads), goes out through `Provisional.Outbound` as
+the trigger's proxy user with `Source.call_context/2` and
+`redact_credentials?: true`, and on a `401` once more with a token
+fetched then. No token is `auth_failed` and nothing is sent. Which of
+the calls the proxy records is the trigger's `record_source_calls`
+(`off` by default, none); for `messages`, `empty_receive?/2` names the
+receive that brought nothing: a `GET` on the messages path answered
+`204`, or 2xx with an empty body or an empty list.
