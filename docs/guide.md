@@ -27,6 +27,8 @@ work and end with an anypoint_mq ack step (message_id
 "${input.item.message_id}", lock_id "${input.item.lock_id}"). An empty poll
 ends the pipeline with nothing ("when_empty": "return", the default), which
 the trigger counts as an empty run; "continue" goes on with count 0.
-"ack": "immediate" acks on arrival instead (at most once). A message that is
+"ack": "immediate" acks on arrival instead (at most once); when the broker
+refuses some acks the step goes on with the acked messages only, and fails
+mq_failure only when it refused all. A message that is
 not acked is delivered again when its lock runs out; nack releases it at
 once. The trigger's timeout must cover the polling time plus the work.

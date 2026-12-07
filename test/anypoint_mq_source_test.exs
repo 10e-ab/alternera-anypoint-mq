@@ -132,10 +132,25 @@ defmodule Alternera.Plugins.AnypointMqSourceTest do
                Source.open(opts, PluginTest.source_context(Source))
     end
 
+    test "a segment a variable filled is trimmed, and refused when it filled nothing" do
+      {:ok, opts} = Contract.init(Source, @settings)
+
+      assert {:ok, %{messages: messages}} =
+               Source.open(
+                 %{opts | environment_id: " env-1\n"},
+                 PluginTest.source_context(Source)
+               )
+
+      assert messages == @messages
+
+      assert {:error, "invalid_config", "environment_id is empty once its variables are filled"} =
+               Source.open(%{opts | environment_id: "  "}, PluginTest.source_context(Source))
+    end
+
     test "a path segment over 256 bytes is refused" do
       long = String.duplicate("x", 257)
 
-      assert {:error, ["destination is over 256 bytes"]} =
+      assert {:error, ["destination must be text of 1 to 256 bytes"]} =
                Contract.init(Source, Map.put(@settings, "destination", long))
     end
 
@@ -145,8 +160,11 @@ defmodule Alternera.Plugins.AnypointMqSourceTest do
       assert Source.capabilities(opts) == %{
                max_batch: 10,
                max_wait_ms: 20_000,
-               max_hold_ms: 43_200_000
+               max_hold_ms: 43_200_000,
+               extend_hold: true
              }
+
+      assert {:ok, %{extend_hold: true}} = Contract.capabilities(Source, opts)
     end
 
     test "the plugin offers it" do
@@ -336,14 +354,32 @@ defmodule Alternera.Plugins.AnypointMqSourceTest do
                Source.settle(session, [{handle("h1"), :ack}, {handle("h2"), :ack}])
     end
 
-    test "a 2xx list that leaves an entry out settles it, unless the list names a failure" do
+    test "an entry is settled only where the answer says so" do
+      # A list that leaves one out, names one with no status, or names a
+      # failure for another: each unnamed entry is not vouched for.
       session =
         open(fn _call ->
-          answer(200, [%{"messageId" => "h1", "status" => "successful"}, "ok"])
+          answer(200, [
+            %{"messageId" => "h1", "status" => "successful"},
+            %{"messageId" => "h3"},
+            "ok"
+          ])
         end)
 
-      assert {:ok, [{_h1, :ok}, {_h2, :ok}]} =
-               Source.settle(session, [{handle("h1"), :ack}, {handle("h2"), :ack}])
+      assert {:ok,
+              [
+                {_h1, :ok},
+                {_h2, {:error, "invalid_response", left_out}},
+                {_h3, {:error, "invalid_response", no_status}}
+              ]} =
+               Source.settle(session, [
+                 {handle("h1"), :ack},
+                 {handle("h2"), :ack},
+                 {handle("h3"), :ack}
+               ])
+
+      assert left_out =~ "does not name it settled"
+      assert no_status =~ "does not name it settled"
 
       session =
         open(fn _call -> answer(200, [%{"messageId" => "h1", "status" => "failure"}]) end)
@@ -352,7 +388,20 @@ defmodule Alternera.Plugins.AnypointMqSourceTest do
               [{_h1, {:error, "mq_failure", _}}, {_h2, {:error, "invalid_response", message}}]} =
                Source.settle(session, [{handle("h1"), :ack}, {handle("h2"), :ack}])
 
-      assert message =~ "names a failure but not this message"
+      assert message =~ "does not name it settled"
+
+      # An empty 2xx, or one status that is no success, vouches for nothing.
+      for empty <- [
+            fn _call -> answer(200, "") end,
+            fn _call -> answer(204, "") end,
+            fn _call -> answer(200, %{"statusMessage" => "done"}) end
+          ] do
+        session = open(empty)
+
+        assert {:ok,
+                [{_h1, {:error, "invalid_response", _}}, {_h2, {:error, "invalid_response", _}}]} =
+                 Source.settle(session, [{handle("h1"), {:retry, 0}}, {handle("h2"), :ack}])
+      end
     end
 
     test "an entry is matched by its lock too: one message held under two locks" do
@@ -386,6 +435,66 @@ defmodule Alternera.Plugins.AnypointMqSourceTest do
     end
   end
 
+  describe "extend/2" do
+    test "sets each lock's time to live to the new hold, in seconds rounded up, ten a call" do
+      session = open(fn call -> answer(200, all_successful(call)) end)
+      holds = for n <- 1..11, do: {handle("e#{n}"), 1_500}
+      holds = holds ++ [{handle("long"), 100_000_000}]
+
+      assert {:ok, answers} = Source.extend(session, holds)
+      assert Enum.map(answers, &elem(&1, 0)) == Enum.map(holds, &elem(&1, 0))
+      assert Enum.all?(answers, &(elem(&1, 1) == :ok))
+
+      calls = collect_calls()
+      assert Enum.all?(calls, &match?({"PATCH", _url, _rows}, &1))
+      assert [{_, url, first}, {_, _, second}] = calls
+      assert url == @messages <> "/locks"
+      assert length(first) == 10
+
+      assert %{"messageId" => "e1", "lockId" => "lock-e1", "ttl" => 2} = hd(first)
+
+      assert List.last(second) == %{
+               "messageId" => "long",
+               "lockId" => "lock-long",
+               "ttl" => 43_200
+             }
+    end
+
+    test "a lock the broker refuses answers mq_failure; one it does not name is not extended" do
+      session =
+        open(fn _call ->
+          answer(200, [
+            %{"messageId" => "h1", "lockId" => "lock-h1", "status" => "successful"},
+            %{
+              "messageId" => "h2",
+              "lockId" => "lock-h2",
+              "status" => "failure",
+              "statusMessage" => "lock not found"
+            }
+          ])
+        end)
+
+      assert {:ok,
+              [
+                {_h1, :ok},
+                {_h2, {:error, "mq_failure", refused}},
+                {_h3, {:error, "invalid_response", _}}
+              ]} =
+               Source.extend(session, [
+                 {handle("h1"), 60_000},
+                 {handle("h2"), 60_000},
+                 {handle("h3"), 60_000}
+               ])
+
+      assert refused =~ "lock not found"
+
+      session = open(fn _call -> {:error, "timeout", "no answer"} end)
+
+      assert {:ok, [{_h1, {:error, "timeout", "no answer"}}]} =
+               Source.extend(session, [{handle("h1"), 60_000}])
+    end
+  end
+
   describe "sent_at/1" do
     test "reads an HTTP date or epoch milliseconds, else nil" do
       assert Source.sent_at("Sat, 1 Jan 2022 02:08:22 GMT") == ~U[2022-01-01 02:08:22Z]
@@ -403,10 +512,10 @@ defmodule Alternera.Plugins.AnypointMqSourceTest do
   end
 
   describe "Wire.body_text/1" do
-    test "a body the broker sent as a value is its JSON, null included" do
+    test "a body the broker sent as a value is its JSON; none is empty" do
       assert Alternera.Plugins.AnypointMq.Wire.body_text("text") == "text"
       assert Alternera.Plugins.AnypointMq.Wire.body_text(%{"a" => 1}) == ~s({"a":1})
-      assert Alternera.Plugins.AnypointMq.Wire.body_text(nil) == "null"
+      assert Alternera.Plugins.AnypointMq.Wire.body_text(nil) == ""
     end
   end
 

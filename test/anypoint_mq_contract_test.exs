@@ -99,28 +99,135 @@ defmodule Alternera.Plugins.AnypointMqContractTest do
       assert {:ok, %{operation: "consume", batch_size: 1, polling_time_ms: 10_000}} =
                AnypointMq.init(settings("consume"))
 
-      assert {:error, ["Anypoint MQ: a consume step does not take properties"]} =
+      assert {:error, ["properties is not a setting of a consume step"]} =
                AnypointMq.init(settings("consume", %{"properties" => []}))
 
-      assert {:error, ["Anypoint MQ: batch_size is 1 to 10"]} =
+      assert {:error, ["batch_size must be a whole number from 1 to 10"]} =
                AnypointMq.init(settings("consume", %{"batch_size" => 11}))
 
-      assert {:error, ["Anypoint MQ: message_id is required: the message's id"]} =
+      assert {:error, ["message_id is required"]} =
                AnypointMq.init(settings("ack", %{"lock_id" => "l"}))
 
-      assert {:error, ["Anypoint MQ: operation is required: " <> _]} =
+      assert {:error, ["message_id is required", "lock_id is required"]} =
+               AnypointMq.init(settings("nack", %{"message_id" => " ", "lock_id" => ""}))
+
+      assert {:error, ["operation is required"]} =
                AnypointMq.init(Map.delete(settings("ack"), "operation"))
+    end
+
+    test "the schema checks every field at once, and fills the consume defaults" do
+      assert {:error, errors} =
+               AnypointMq.init(
+                 settings("consume", %{
+                   "batch_size" => "5",
+                   "when_empty" => "stop",
+                   "proxy_user_id" => "nobody",
+                   "colour" => "red"
+                 })
+               )
+
+      assert Enum.sort(errors) ==
+               Enum.sort([
+                 "batch_size must be a whole number from 1 to 10",
+                 "when_empty must be return or continue",
+                 "proxy_user_id must match " <>
+                   hd(
+                     for %{key: "proxy_user_id", pattern: p} <- AnypointMq.settings_schema(),
+                         do: p
+                   ),
+                 "colour is not a setting"
+               ])
+
+      assert {:ok,
+              %{
+                polling_time_ms: 10_000,
+                batch_size: 1,
+                lock_ttl_ms: 120_000,
+                when_empty: :return,
+                ack: :manual,
+                proxy_user_id: "0192f0c4-0000-7000-8000-0000000000ab"
+              }} =
+               AnypointMq.init(
+                 settings("consume", %{
+                   "proxy_user_id" => " 0192F0C4-0000-7000-8000-0000000000AB "
+                 })
+               )
+
+      assert {:error, ["destination must be text of at least 1 bytes"]} =
+               AnypointMq.init(settings("consume", %{"destination" => "  "}))
+
+      long = String.duplicate("q", 128)
+
+      assert {:error, ["destination must be at most 127 bytes"]} =
+               AnypointMq.init(settings("consume", %{"destination" => long}))
+
+      assert {:ok, _} =
+               AnypointMq.init(settings("consume", %{"destination" => "${vars.q}" <> long}))
     end
 
     test "leaves the broker to a Configuration step, and checks a literal one" do
       bare = Map.drop(settings("consume"), ~w(broker_url organization_id environment_id))
       assert {:ok, %{broker_url: nil}} = AnypointMq.init(bare)
 
-      assert {:error, ["Anypoint MQ: broker_url \"ftp://x\" is not a broker URL" <> _]} =
+      assert {:error, ["broker_url \"ftp://x\" is not a broker URL" <> _]} =
                AnypointMq.init(settings("consume", %{"broker_url" => "ftp://x"}))
 
       assert {:ok, %{broker_url: "{{MQ_BROKER}}"}} =
                AnypointMq.init(settings("consume", %{"broker_url" => "{{MQ_BROKER}}"}))
+    end
+
+    test "To rows take only the operation's own outputs" do
+      to = %{"in" => "vars", "name" => "x"}
+
+      assert {:error, ["To row 1: a publish step has no output messages"]} =
+               AnypointMq.init(
+                 settings("publish", %{"targets" => [%{"output" => "messages", "to" => to}]})
+               )
+
+      assert [%{key: ["targets", 0, "output"], role: :targets}] =
+               Alternera.Plugin.Settings.errors(
+                 AnypointMq,
+                 settings("publish", %{"targets" => [%{"output" => "messages", "to" => to}]})
+               )
+
+      assert {:error, _} =
+               AnypointMq.init(
+                 settings("consume", %{"targets" => [%{"output" => "message_id", "to" => to}]})
+               )
+
+      assert {:ok, _} =
+               AnypointMq.init(
+                 settings("ack", %{
+                   "message_id" => "m",
+                   "lock_id" => "l",
+                   "targets" => [%{"output" => "message_id", "to" => to}]
+                 })
+               )
+
+      assert Enum.map(AnypointMq.operation_outputs("consume"), & &1.name) ==
+               ~w(messages message count status)
+
+      assert Enum.map(AnypointMq.operation_outputs("nack"), & &1.name) == ~w(message_id status)
+    end
+
+    test "the schema's direction and consume fields agree with init/1" do
+      schema = Map.new(AnypointMq.settings_schema(), &{&1.key, &1})
+
+      assert schema["direction"].allows == [:request, :response, :answer]
+
+      for value <- ~w(request response answer) do
+        assert {:ok, %{direction: direction}} =
+                 AnypointMq.init(settings("consume", %{"direction" => value}))
+
+        assert Atom.to_string(direction) == value
+      end
+
+      assert {:error, ["direction must be request, response or answer"]} =
+               AnypointMq.init(settings("consume", %{"direction" => "sideways"}))
+
+      for key <- AnypointMq.operation_keys("consume") do
+        assert String.starts_with?(schema[key].description, "consume: "), key
+      end
     end
 
     test "the broker, organization and environment are configurable; the rest is the step's" do
@@ -191,13 +298,22 @@ defmodule Alternera.Plugins.AnypointMqContractTest do
       assert %{"origin" => "GET", "Content-Type" => "text/plain"} ==
                Jason.decode!(call.body)["properties"]
 
-      assert {:error, ["Anypoint MQ: property 1: a property needs a name"]} =
+      assert {:error, ["property 1: name is required"]} =
                AnypointMq.init(
                  settings("publish", %{"properties" => [%{"name" => "", "value" => "v"}]})
                )
 
-      assert {:error,
-              ["Anypoint MQ: direction \"Request\" is not one of request, response, answer"]} =
+      assert {:error, ["property 2: name a is given twice"]} =
+               AnypointMq.init(
+                 settings("publish", %{
+                   "properties" => [
+                     %{"name" => "a", "value" => "1"},
+                     %{"name" => " a ", "value" => "2"}
+                   ]
+                 })
+               )
+
+      assert {:error, ["direction must be request, response or answer"]} =
                AnypointMq.init(settings("publish", %{"direction" => "Request"}))
     end
 
@@ -381,6 +497,138 @@ defmodule Alternera.Plugins.AnypointMqContractTest do
       assert_received {:called, %{method: "GET"}, _}
       assert_received {:called, %{method: "DELETE", url: @base, body: acks}, _}
       assert Jason.decode!(acks) == [%{"messageId" => "m-1", "lockId" => "l-1"}]
+    end
+
+    test "immediate acks the broker refuses in part go on with the acked ones only" do
+      body =
+        Jason.encode!([
+          %{"headers" => %{"messageId" => "m-1", "lockId" => "l-1"}, "body" => "x"},
+          %{"headers" => %{"messageId" => "m-2", "lockId" => "l-2"}, "body" => "y"},
+          %{"headers" => %{"messageId" => "m-3", "lockId" => "l-3"}, "body" => "z"}
+        ])
+
+      stub(fn
+        %{method: "GET"} ->
+          answer(200, body)
+
+        %{method: "DELETE"} ->
+          answer(
+            200,
+            Jason.encode!([
+              %{"messageId" => "m-1", "lockId" => "l-1", "status" => "successful"},
+              %{
+                "messageId" => "m-2",
+                "lockId" => "l-2",
+                "status" => "failure",
+                "statusMessage" => "lock expired"
+              },
+              %{"messageId" => "m-3", "lockId" => "l-3", "status" => "successful"}
+            ])
+          )
+      end)
+
+      step = PluginTest.step!(AnypointMq, settings("consume", %{"ack" => "immediate"}))
+
+      # m-1 and m-3 are deleted from the queue: failing the step would lose
+      # them. m-2 stays locked and comes again when its lock lapses.
+      assert {:cont, _request, %{values: outputs, summary: summary}} =
+               PluginTest.run_step(step, :request, @request)
+
+      assert %{"count" => 2, "message" => %{"message_id" => "m-1"}} = outputs
+      assert Enum.map(outputs["messages"], & &1["message_id"]) == ["m-1", "m-3"]
+      assert %{acked: 2, ack_refused: 1} = summary
+    end
+
+    test "immediate acks the broker refuses all of fail the step mq_failure" do
+      body =
+        Jason.encode!([
+          %{"headers" => %{"messageId" => "m-1", "lockId" => "l-1"}, "body" => "x"},
+          %{"headers" => %{"messageId" => "m-2", "lockId" => "l-2"}, "body" => "y"}
+        ])
+
+      for refusal <- [
+            ~s({"status":"failure","statusMessage":"locks lapsed"}),
+            ~s([{"messageId":"m-1","status":"failure","statusMessage":"locks lapsed"},{"messageId":"m-2","status":"failure"}])
+          ] do
+        stub(fn
+          %{method: "GET"} -> answer(200, body)
+          %{method: "DELETE"} -> answer(200, refusal)
+        end)
+
+        step = PluginTest.step!(AnypointMq, settings("consume", %{"ack" => "immediate"}))
+
+        assert {:error, "mq_failure", message, %{calls: [_poll, _ack]}} =
+                 PluginTest.run_step(step, :request, @request)
+
+        assert message =~ "refused all 2 acks"
+        assert message =~ "locks lapsed"
+      end
+    end
+
+    test "an ack answer that names one refused message refuses only that one" do
+      body =
+        Jason.encode!([
+          %{"headers" => %{"messageId" => "m-1", "lockId" => "l-1"}, "body" => "x"},
+          %{"headers" => %{"messageId" => "m-2", "lockId" => "l-2"}, "body" => "y"}
+        ])
+
+      stub(fn
+        %{method: "GET"} ->
+          answer(200, body)
+
+        %{method: "DELETE"} ->
+          answer(200, ~s({"messageId":"m-2","status":"failure","statusMessage":"lock expired"}))
+      end)
+
+      step = PluginTest.step!(AnypointMq, settings("consume", %{"ack" => "immediate"}))
+
+      assert {:cont, _request,
+              %{values: %{"count" => 1, "messages" => [%{"message_id" => "m-1"}]}}} =
+               PluginTest.run_step(step, :request, @request)
+    end
+
+    test "a 2xx ack answer that is not JSON goes on with every message: they may be gone" do
+      body =
+        Jason.encode!([%{"headers" => %{"messageId" => "m-1", "lockId" => "l-1"}, "body" => "x"}])
+
+      stub(fn
+        %{method: "GET"} -> answer(200, body)
+        %{method: "DELETE"} -> answer(200, "OK")
+      end)
+
+      step = PluginTest.step!(AnypointMq, settings("consume", %{"ack" => "immediate"}))
+
+      assert {:cont, _request, %{values: %{"count" => 1}}} =
+               PluginTest.run_step(step, :request, @request)
+    end
+
+    test "a failed ack reports the ack's own status" do
+      body =
+        Jason.encode!([%{"headers" => %{"messageId" => "m-1", "lockId" => "l-1"}, "body" => "x"}])
+
+      stub(fn
+        %{method: "GET"} -> answer(200, body)
+        %{method: "DELETE"} -> answer(503, "busy")
+      end)
+
+      step = PluginTest.step!(AnypointMq, settings("consume", %{"ack" => "immediate"}))
+
+      assert {:error, "http_status", "the broker answered the ack 503: busy", %{status: 503}} =
+               PluginTest.run_step(step, :request, @request)
+    end
+
+    test "a message whose body is null has an empty body, not the text null" do
+      stub(fn _call ->
+        answer(200, ~s([{"headers":{"messageId":"m-1","lockId":"l-1"},"body":null}]))
+      end)
+
+      step = PluginTest.step!(AnypointMq, settings("consume"))
+
+      assert {:cont, _request, %{values: %{"message" => message}}} =
+               PluginTest.run_step(step, :request, @request)
+
+      assert message["body"] == ""
+      refute Map.has_key?(message, "json")
     end
 
     test "a 401 fetches a new token and calls once more" do

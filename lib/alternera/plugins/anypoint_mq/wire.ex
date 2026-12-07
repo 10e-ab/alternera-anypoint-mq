@@ -127,8 +127,14 @@ defmodule Alternera.Plugins.AnypointMq.Wire do
 
   def settleable?(_entry), do: false
 
-  @doc "A received message's body as text: the JSON of one the broker sent as a value."
+  @doc """
+  A received message's body as text: the JSON of one the broker sent as a
+  value; empty when it sent none (`null` or no `body`), as a message with
+  no payload is, not the text `null`, which a later step would read as a
+  JSON document.
+  """
   @spec body_text(term()) :: binary()
+  def body_text(nil), do: ""
   def body_text(body) when is_binary(body), do: body
   def body_text(body), do: Jason.encode!(body)
 

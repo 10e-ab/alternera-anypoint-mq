@@ -109,7 +109,7 @@ Its outputs:
 
 | Output | What it is |
 |--------|------------|
-| Messages (`messages`, the default) | The list of messages, each `{"message_id", "lock_id", "body", "json", "properties", "headers", "delivery_count", "created"}`; `json` is the body read as JSON, present only when the body is a JSON object or array |
+| Messages (`messages`, the default) | The list of messages, each `{"message_id", "lock_id", "body", "json", "properties", "headers", "delivery_count", "created"}`; `json` is the body read as JSON, present only when the body is a JSON object or array; `body` is empty for a message that has none |
 | First message (`message`) | The first of them |
 | Count (`count`) | How many came |
 | Status (`status`) | The broker's status |
@@ -123,9 +123,11 @@ no messages.
 later steps acknowledge each message once its work is done, and one whose
 work failed is delivered again. **On arrival** (`immediate`) acknowledges
 every message as it arrives, before any work, so a message whose work
-fails is lost. When that acknowledgement fails, the step fails and the
-messages stay locked until their lock time runs out, when the queue
-delivers them again.
+fails is lost. When the broker refuses some of those acknowledgements,
+the step goes on with the messages it did acknowledge (they are already
+gone from the queue) and leaves the refused ones out; those stay locked
+until their lock time runs out, when the queue delivers them again. Only
+when it refuses all of them does the step fail with `mq_failure`.
 
 The pipeline that consumes runs from a **Continuous** trigger on the
 [**Triggers**](app:/pipelines?pipelines_tab=triggers) tab, whose next
@@ -212,16 +214,23 @@ and the calls go out as the trigger's proxy user.
 
 The trigger polls for as many messages as it has room for, at most ten,
 waits up to 20 seconds for the first (less where the trigger's **Long
-poll wait** says), and locks each for its **Timeout**
-and 30 seconds more. It runs the pipeline once per message, then
+poll wait** says), and locks each; it keeps the lock alive while the
+message waits for its run and while the run lasts, by lengthening the
+lock's time to live, so a message whose consumer stopped comes back
+soon. It runs the pipeline once per message, then
 acknowledges a message the pipeline answered with a 2xx. Any other it
 keeps locked for its retry time: the trigger sets the lock's time to
 live to the wait, at most 12 hours, and the queue delivers the message
 again when the lock runs out. A queue with a dead-letter queue and a
 delivery limit moves one that keeps coming back there.
 
-Changing a lock's time to live follows the broker API's description and
-has not been tried against a live broker.
+A message is acknowledged or released only where the broker's answer
+says it was; one the answer does not name comes back when its lock runs
+out.
+
+Changing a lock's time to live (for a retry, and to keep a lock alive)
+follows the broker API's description and has not been tried against a
+live broker.
 
 The trigger's calls to the broker are not recorded unless its **Record
 the source's calls** says so
@@ -248,7 +257,7 @@ the step fails with `mq_failure`.
 |------|------|
 | `auth_failed` | No auth profile for the broker's host, or its token could not be fetched. |
 | `http_status` | The broker answered outside 2xx, such as 404 for a destination that does not exist; the message carries the start of its answer and the error the status. |
-| `mq_failure` | The broker refused an ack, a nack or a message with `status: failure`, such as for a lock that ran out. |
+| `mq_failure` | The broker refused an ack, a nack or a message with `status: failure`, such as for a lock that ran out; for a consume that acknowledges on arrival, only when it refused every message. |
 | `invalid_response` | The answer to a consume is not a list of messages, or holds an entry that is not one with an id and a lock. |
 | `invalid_source` | A publish's body has no value or is not text. |
 | `invalid_config` | The broker URL, organization or environment is not set, by the step or a Configuration step, or resolves to nothing. |
