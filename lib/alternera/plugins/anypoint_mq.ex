@@ -181,8 +181,8 @@ defmodule Alternera.Plugins.AnypointMq do
         settle_ids(operation, values) ++
         broker_url_error(values["broker_url"]) ++
         destination_error(values["destination"]) ++
-        property_errors(operation, values["properties"]) ++
-        target_errors(raw, cast.targets, operation)
+        property_errors(operation, Settings.rows(cast, ["properties"])) ++
+        target_errors(raw, cast, operation)
 
     if errors == [] do
       {:ok,
@@ -239,10 +239,11 @@ defmodule Alternera.Plugins.AnypointMq do
   defp destination_error(_absent), do: []
 
   # A row with neither a name nor a value is one the editor just added, and
-  # is left out; any other needs a name no earlier row has.
-  defp property_errors("publish", rows) when is_list(rows) do
+  # is left out; any other needs a name no earlier row has. Each row is
+  # `{row, stored_index}` (`Settings.rows/2`), so an error is keyed at the
+  # row's stored place even when a lenient load left an earlier row out.
+  defp property_errors("publish", rows) do
     rows
-    |> Enum.with_index()
     |> Enum.reject(fn {row, _index} -> blank_property?(row) end)
     |> Enum.reduce({[], MapSet.new()}, fn {row, index}, {errors, seen} ->
       name = row["name"]
@@ -269,11 +270,14 @@ defmodule Alternera.Plugins.AnypointMq do
 
   defp blank_property?(row), do: row["name"] == "" and row["value"] == ""
 
-  # A To row of an output the operation does not produce.
-  defp target_errors(raw, rows, operation) when is_list(rows) do
+  # A To row of an output the operation does not produce, keyed at its
+  # stored place.
+  defp target_errors(raw, %Settings{targets: rows} = cast, operation) when is_list(rows) do
     names = MapSet.new(operation_outputs(operation), & &1.name)
+    indexes = for {_row, index} <- Settings.rows(cast, ["targets"]), do: index
 
-    for {%{output: output}, index} <- Enum.with_index(rows),
+    for {%{output: output}, place} <- Enum.with_index(rows),
+        index = Enum.at(indexes, place, place),
         not MapSet.member?(names, output) do
       key = if Map.has_key?(raw, "targets"), do: ["targets", index, "output"], else: ["target"]
 
@@ -281,7 +285,7 @@ defmodule Alternera.Plugins.AnypointMq do
     end
   end
 
-  defp target_errors(_raw, _rows, _operation), do: []
+  defp target_errors(_raw, _cast, _operation), do: []
 
   defp operation_opts("publish", %Settings{values: values} = cast) do
     %{
@@ -289,7 +293,7 @@ defmodule Alternera.Plugins.AnypointMq do
       message_id: blank_nil(values["message_id"]),
       message_group_id: blank_nil(values["message_group_id"]),
       delivery_delay_ms: values["delivery_delay_ms"],
-      properties: properties(values["properties"])
+      properties: properties(cast)
     }
   end
 
@@ -312,14 +316,13 @@ defmodule Alternera.Plugins.AnypointMq do
     do: %{in: Location.own_body(Location.phase_side(direction)), path: nil}
 
   # Each property as `{name, value, index}`, `index` its place in the
-  # stored list, which its value's template is resolved at.
-  defp properties(rows) when is_list(rows) do
-    for {row, index} <- Enum.with_index(rows),
+  # stored list, which its value's template is resolved at. A lenient load
+  # keeps only the valid rows, so the index comes from `Settings.rows/2`.
+  defp properties(cast) do
+    for {row, index} <- Settings.rows(cast, ["properties"]),
         not blank_property?(row),
         do: {row["name"], row["value"], index}
   end
-
-  defp properties(_none), do: []
 
   defp blank_nil(nil), do: nil
 

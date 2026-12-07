@@ -237,6 +237,19 @@ defmodule Alternera.Plugins.AnypointMqContractTest do
   end
 
   describe "publish" do
+    test "a lenient load keeps each property at its stored row" do
+      settings =
+        settings("publish", %{
+          "properties" => [
+            %{"name" => String.duplicate("n", 300), "value" => "${method}"},
+            %{"name" => "origin", "value" => "${path}"}
+          ]
+        })
+
+      assert {:ok, opts, [_skipped]} = AnypointMq.load(settings)
+      assert opts.properties == [{"origin", "${path}", 1}]
+    end
+
     test "sends the side's body as one message, with its content type and properties" do
       stub(fn _call -> answer(201, ~s({"messageId":"m-1","status":"successful"})) end)
 
