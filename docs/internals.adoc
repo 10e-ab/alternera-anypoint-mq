@@ -13,21 +13,38 @@ contract and Jason, and calls nothing of the proxy: the broker call goes
 through `Provisional.Outbound`, the token through
 `Provisional.Credentials`.
 
-An `anypoint_mq` step is a `call/3` plugin (<<plugin-sdk>>), `use
-Alternera.Plugin` with `directional`, `stoppable`, `run_in_task` and
-`exchange`, and `side_effect?/0` true. Its `"operation"` is one of
-`publish`, `consume`, `ack` and `nack`; `init/1` refuses a key that
-belongs to another operation (`operation_keys/1`), so a step carries only
-what it uses. `broker_url`, `organization_id` and `environment_id` are
-the step's only `configurable` fields: a Configuration step's
-`plugins.anypoint_mq` fills them, and `init/1` accepts each empty. A
-literal `broker_url` is checked by `Broker.check_url/1` (http or https,
-a host, no query or fragment, a trailing `/` trimmed); one holding a
-reference is checked when it is resolved. `proxy_user_id` is a UUID, the
-proxy user the call goes out as. The numeric fields are checked against
-`range/1`: `polling_time_ms` 0 to 20000, `batch_size` 1 to 10,
-`lock_ttl_ms` 1000 to 86400000, `delivery_delay_ms` 0 to 900000, the
-broker's own limits. A publish without `source` reads its side's own
+An `anypoint_mq` step is a `call/3` plugin on the plugin SDK, `use
+Alternera.Plugin` with `directional`, `stoppable`, `run_in_task`,
+`exchange` and `settings: :cast`, and `side_effect?/0` true. Its
+settings are checked from `settings_schema/0` (`Settings.cast/3`, run by
+the generated `init/1` and `load/1`): the types, `operation`,
+`when_empty` and `ack` as enums, the numeric ranges (`polling_time_ms` 0
+to 20000, `batch_size` 1 to 10, `lock_ttl_ms` 1000 to 86400000,
+`delivery_delay_ms` 0 to 900000, the broker's own limits) and the
+consume defaults, the ids' 256 bytes trimmed, `proxy_user_id` a UUID
+(`pattern`), `"direction"` a `:direction` field taking `request`,
+`response` or `answer` (an Implementation of own steps), the `source`
+location and the To rows, and at most 64 properties, each with a name.
+`broker_url`, `organization_id` and `environment_id` are the step's only
+`configurable` fields: a Configuration step's `plugins.anypoint_mq` fills
+them, so the schema takes each empty.
+
+`settings_opts/1` keeps what the schema cannot say, each error a
+`SettingError` keyed at its field: a key of another operation
+(`operation_keys/1`; the schema has no per-operation fields), an ack's
+or nack's `message_id` and `lock_id`, a literal `broker_url`
+(`Broker.check_url/1`: http or https, a host, no query or fragment, a
+trailing `/` trimmed; one holding a reference is checked when it is
+resolved), a literal destination's 127 bytes (a template's is checked
+when resolved), a property row's blank or repeated name (a row with
+neither a name nor a value is one the editor just added, and is left
+out), and a To row of an output the operation does not produce
+(`operation_outputs/1`: a consume's `messages`, `message`, `count`; a
+publish's, ack's or nack's `message_id`; every one's `status`), which the
+editor offers only and drops on a switch. It then builds the opts. The
+editor `use`s `Alternera.Plugin.Editor`, draws the number fields with
+`Default.field/1` and shows each error at its field from
+`setting_errors`. A publish without `source` reads its side's own
 body (`Location.own_body(Location.phase_side(dir))`), which
 `signature/2` adds as a read so that the step runs in the body phase.
 
@@ -65,8 +82,8 @@ the auth profile that matches the call's URL and sends the call through
 place of the token, and the time the step has left less
 `call_reserve_ms/1` (500 ms, or a tenth of what is left when that is
 less). No token is `auth_failed` and nothing is sent. A 401 asks once
-more with `renew:` the rejected value, as the Request step does
-(xref:plugins.adoc#request-plugin[Request]), and sends again. The answer's
+more with `renew:` the rejected value, as the proxy's Request step does,
+and sends again. The answer's
 body is read whole (`Body.wrap/1`, `Body.read/1`) and released.
 
 Every template of the step is `secrecy: :plain`, the properties' values
@@ -82,18 +99,33 @@ A status outside 2xx is `http_status` with the start of the answer; an
 ack, nack or publish answered `{"status": "failure"}` is `mq_failure`.
 A consume makes each message `%{"message_id", "lock_id", "body",
 "properties", "headers", "delivery_count", "created"}`, plus `"json"`
-when the body decodes to a map or a list, and outputs `messages`,
+when the body decodes to a map or a list; a body the broker sent as
+`null`, or none, is empty text (`Wire.body_text/1`). It outputs `messages`,
 `message` (the first), `count` and `status`. With none it returns
 `{:return, nil, summary}` when `when_empty` is `return` (the default),
 so the execution still shows the poll's call: the
 pipeline ends with no answer body, which a pipeline trigger counts as
-an empty run (xref:index.adoc#pipeline-triggers[Pipeline triggers]).
+an empty run (the proxy's pipeline triggers).
 With `ack: immediate` the step acknowledges the batch at once with
-`DELETE …/destinations/<d>/messages` and `[{messageId, lockId}]`, and a
-`failure` in that answer is `mq_failure`.
+`DELETE …/destinations/<d>/messages` and `[{messageId, lockId}]`
+(`Broker.batch_outcome/2`). A message the broker acked is gone from the
+queue, so the step goes on with every one it acked: a list answer's
+`failure` rows name the refused messages (by `messageId`, and `lockId`
+where the row gives one), and the outputs keep only the others, the
+summary saying `acked` and `ack_refused`, with a warning logged. A
+message no failure row names counts as acked, and so does every message
+of a 2xx answer that is not JSON (the call was answered 2xx; keeping one
+the broker deleted is the safe side). One object with `status: failure`
+refuses the message it names, or every message when it names none. Only
+when every message is refused does the step fail `mq_failure`, with the
+ack's status; a refused message stays
+locked until its lock lapses, then comes again. The batch answer's shape
+is read from the API's description (which gives one object, yet speaks
+of a status for each part), not tried against a broker.
 
 The summary carries `operation`, `destination`, `base`, `status`,
-`calls`, `outbound_us` and `fingerprint`; `record` is built only when the
+`calls`, `outbound_us` and `fingerprint` (and an immediate consume's
+`acked`, `ack_refused`); `record` is built only when the
 step is played from the preview. The fingerprint leaves out a generated
 message id and the polling time, so a played consume or publish matches
 the step after either changes. The step has no consumer loop of its
@@ -109,15 +141,18 @@ Request step's.
 === The message source
 
 `Plugins.AnypointMq.source/0` answers `AnypointMq.Source`, a
-`Provisional.Source` (xref:index.adoc#source-triggers[Source triggers]).
+`Provisional.Source`, which the proxy's source triggers read.
 Its settings are `broker_url`, `organization_id`, `environment_id` and
-`destination`, all required; a literal `broker_url` is checked by
+`destination`, all required, checked from `source_schema/0` with
+`Settings.cast_schema/3` (text, given, at most 256 bytes); a literal `broker_url` is checked by
 `Wire.check_url/1` and one holding `{{`, a tenant variable, when the
 source opens, as each path segment is checked again then against the
 256-byte limit. Its capabilities are `max_batch` 10, `max_wait_ms`
 20 000 and `max_hold_ms` 43 200 000: a receive's `lockTtl` takes 24
 hours, but a lock change takes 12, and the runner counts a retry's delay
-within `max_hold_ms` (`Verdict.of/3`).
+within `max_hold_ms`. `extend_hold` is true: `extend/2` keeps a hold
+alive with the same lock change as a retry's delay, so the runner can
+receive with a short hold and lengthen it while the run lasts.
 
 `open/2` builds
 `<broker_url>/organizations/<org>/environments/<env>/destinations/<d>/messages`.
@@ -133,11 +168,11 @@ a character written as `\uXXXX` triples), so a batch can pass the
 30 MiB plus 80 KiB for its headers and the answer's own JSON. Sized for
 a batch it would be about 300 MiB, read whole and decoded in memory. A
 larger answer fails `response_too_large`: the runner counts a failed
-poll and asks for fewer messages from then on
-(xref:index.adoc#source-triggers[Source triggers]), and the messages the
+poll and asks for fewer messages from then on, and the messages the
 broker locked for it come back when their locks lapse. A
 message's `id` is `headers.messageId`, its `handle` `%{"message_id",
-"lock_id"}`, its `body` the body as text (`Wire.body_text/1`), its
+"lock_id"}`, its `body` the body as text (`Wire.body_text/1`, empty for
+none), its
 attributes the `properties`, each value as text (JSON for a list or an
 object), `receive_count` the `deliveryCount` and `sent_at` the `created`
 header, an HTTP date or epoch milliseconds (`Source.sent_at/1`).
@@ -146,20 +181,33 @@ header, an HTTP date or epoch milliseconds (`Source.sent_at/1`).
 `DELETE …/messages` with `[{messageId, lockId}]`; `{:retry, delay}` with a
 delay above 0 is `PATCH …/messages/locks` with `[{messageId, lockId,
 ttl}]`, the delay in whole seconds rounded up, 1 to 43 200, as the API
-documents the field (a receive's `lockTtl` is in milliseconds; the lock
-change has not been tried against a broker); `{:retry, 0}` and `:reject`
-are `DELETE …/messages/locks`, which releases the lock at once. The
-runner settles a reject as a retry with a delay (`Verdict.settle_as/4`),
-so a rejected message's lock is changed too. An answer that is a list
-settles each entry by the `status` of the row naming it, `failure` being
-`mq_failure`: the row with its `messageId` and `lockId`, else one that
-gives only either (a message can be held under two locks once one has
-lapsed). An entry no row names settles as the 2xx alone, unless the list
-names a failure, when it is `invalid_response`; a row that is not an
-object is passed over. An answer that is one object (the ack and nack
-batches are documented to answer so) settles every entry by its
-`status`; an empty one settles them all. A status outside 2xx, or a call
-that fails, answers its failure for every entry of the call.
+documents the field (a receive's `lockTtl` is in milliseconds);
+`{:retry, 0}` and `:reject` are `DELETE …/messages/locks`, which
+releases the lock at once. The runner settles a reject as a retry with a
+delay, so a rejected message's lock is changed too. `extend/2` sends the
+same `PATCH …/messages/locks`, each hold as the `ttl` in whole seconds
+rounded up, 1 to 43 200.
+
+An entry is settled only where the answer says so. An answer that is a
+list settles each entry by the `status` of the row naming it: the row
+with its `messageId` and `lockId`, else one that gives only either (a
+message can be held under two locks once one has lapsed); `successful`
+is `:ok`, `failure` is `mq_failure`. An entry no row names, a row with no
+`status`, an empty answer or one that is not a status answer
+`invalid_response`: the source cannot vouch for them, and the message
+comes back when its lock lapses (an ack the broker did make then shows
+as a failure the runner logs, never as a message lost). A row that is
+not an object is passed over. An answer that is one object (the ack and
+nack batches are documented to answer so) settles every entry by its
+`status`. A status outside 2xx, or a call that fails, answers its
+failure for every entry of the call.
+
+Untried against a broker: the lock change's `ttl` in seconds (the API's
+description gives seconds, while a receive's `lockTtl` is in
+milliseconds), whether it counts from the call (which `extend/2` relies
+on), and the batch answers' shapes (the API's description gives the ack
+and nack batches one object, the lock change a list of rows). The tests
+play the broker with stubs.
 
 Each call takes the token of the tenant's auth profile for the broker's
 host (`Wire.token/3`, `Credentials.for_call/3` with the source's context,

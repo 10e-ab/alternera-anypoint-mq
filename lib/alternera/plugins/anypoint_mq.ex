@@ -14,7 +14,9 @@ defmodule Alternera.Plugins.AnypointMq do
       nothing (`when_empty: "return"`, the default), which a trigger's run
       counts as empty, or goes on with no messages (`"continue"`). With
       `ack: "immediate"` the messages are acknowledged as they arrive
-      (at most once); the default, `"manual"`, leaves that to later steps;
+      (at most once), and the step goes on with those the broker acked,
+      failing only when it refused them all; the default, `"manual"`,
+      leaves that to later steps;
     * `ack` acknowledges one message (`message_id` and `lock_id`), which
       deletes it from the queue;
     * `nack` releases a message's lock, so the queue delivers it again.
@@ -65,7 +67,9 @@ defmodule Alternera.Plugins.AnypointMq do
 
   A message is `%{"message_id", "lock_id", "body", "properties",
   "headers", "delivery_count", "created"}`, plus `"json"` when its body
-  parses as JSON.
+  parses as JSON; a message with no body (`null`) has an empty one.
+  A To row takes only the operation's own outputs
+  (`operation_outputs/1`).
 
   ## In the preview
 
@@ -85,25 +89,35 @@ defmodule Alternera.Plugins.AnypointMq do
     directional: true,
     stoppable: true,
     run_in_task: true,
-    exchange: true
+    exchange: true,
+    settings: :cast
 
   @behaviour Alternera.Plugin.Provisional.Editing
 
   alias Alternera.Plugin.Location
+  alias Alternera.Plugin.SettingError
+  alias Alternera.Plugin.Settings
   alias Alternera.Plugin.Targets
   alias Alternera.Plugins.AnypointMq.Broker
 
   @operations ~w(publish consume ack nack)
-  @directions ~w(request response answer)
   @when_empty ~w(return continue)
   @ack_modes ~w(manual immediate)
 
-  @common ~w(operation direction broker_url organization_id environment_id destination proxy_user_id targets)
+  # The keys each operation takes beside the common ones. The schema lists
+  # them all; `settings_opts/1` refuses another operation's.
   @by_operation %{
     "publish" => ~w(source message_id message_group_id delivery_delay_ms properties),
     "consume" => ~w(polling_time_ms batch_size lock_ttl_ms when_empty ack),
     "ack" => ~w(message_id lock_id),
     "nack" => ~w(message_id lock_id)
+  }
+  @operation_keys @by_operation |> Map.values() |> List.flatten() |> Enum.uniq()
+  @outputs_by_operation %{
+    "publish" => ~w(message_id status),
+    "consume" => ~w(messages message count status),
+    "ack" => ~w(message_id status),
+    "nack" => ~w(message_id status)
   }
 
   # The broker's own limits (its REST API's).
@@ -119,7 +133,7 @@ defmodule Alternera.Plugins.AnypointMq do
   @max_properties 64
 
   # A proxy user's id: a UUID in its hyphenated form, either case.
-  @uuid ~r/\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z/
+  @uuid "\\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\z"
 
   @doc "The queue as a message source, for a source trigger (`AnypointMq.Source`)."
   @spec source() :: module()
@@ -133,306 +147,189 @@ defmodule Alternera.Plugins.AnypointMq do
   @spec operation_keys(String.t()) :: [String.t()]
   def operation_keys(operation), do: Map.get(@by_operation, operation, [])
 
-  @doc "A consume step's defaults, by key."
+  @doc """
+  The outputs `operation` produces: a To row of another output `init/1`
+  refuses it, and the editor offers only these. An unknown operation has
+  all of them.
+  """
+  @spec operation_outputs(String.t() | nil) :: [Alternera.Plugin.output()]
+  def operation_outputs(operation) do
+    case Map.fetch(@outputs_by_operation, operation) do
+      {:ok, names} -> Enum.filter(outputs(), &(&1.name in names))
+      :error -> outputs()
+    end
+  end
+
+  @doc "The schema's defaults, by key: a consume step's."
   @spec defaults() :: %{String.t() => term()}
   def defaults,
-    do: %{
-      "polling_time_ms" => @default_polling_time_ms,
-      "batch_size" => @default_batch_size,
-      "lock_ttl_ms" => @default_lock_ttl_ms,
-      "when_empty" => "return",
-      "ack" => "manual"
-    }
-
-  @doc "The inclusive range of a number setting."
-  @spec range(String.t()) :: {integer(), integer()}
-  def range("polling_time_ms"), do: @polling_time_ms
-  def range("batch_size"), do: @batch_size
-  def range("lock_ttl_ms"), do: @lock_ttl_ms
-  def range("delivery_delay_ms"), do: @delivery_delay_ms
+    do: for(%{key: key, default: value} <- settings_schema(), into: %{}, do: {key, value})
 
   ## Settings
 
+  # The schema has checked types, enums, ranges, lengths, the UUID, the
+  # direction, the source and the To rows (`Settings.cast/3`). What it
+  # cannot say: which keys and outputs belong to the operation, what an
+  # ack or nack requires, a literal broker URL, a literal destination's
+  # length, and the properties' blank rows and names.
   @impl true
-  def init(settings) when is_map(settings) do
-    settings = Map.new(settings, fn {key, value} -> {to_string(key), value} end)
+  def settings_opts(%Settings{values: values, raw: raw} = cast) do
+    operation = values["operation"]
 
-    with {:ok, operation} <- operation(settings),
-         :ok <- known_keys(settings, operation),
-         {:ok, direction, access} <- direction(Map.get(settings, "direction")),
-         {:ok, broker_url} <- broker_url(Map.get(settings, "broker_url")),
-         {:ok, organization_id} <- optional_text(settings, "organization_id", @max_id),
-         {:ok, environment_id} <- optional_text(settings, "environment_id", @max_id),
-         {:ok, destination} <- destination(Map.get(settings, "destination")),
-         {:ok, user} <- proxy_user(Map.get(settings, "proxy_user_id")),
-         {:ok, own} <- operation_opts(operation, settings, direction, access),
-         {:ok, rows} <- rows(settings, access) do
+    errors =
+      other_operations_keys(raw, operation) ++
+        settle_ids(operation, values) ++
+        broker_url_error(values["broker_url"]) ++
+        destination_error(values["destination"]) ++
+        property_errors(operation, Settings.rows(cast, ["properties"])) ++
+        target_errors(raw, cast, operation)
+
+    if errors == [] do
       {:ok,
-       Map.merge(own, %{
+       Map.merge(operation_opts(operation, cast), %{
          operation: operation,
-         direction: direction,
-         broker_url: broker_url,
-         organization_id: organization_id,
-         environment_id: environment_id,
-         destination: destination,
-         proxy_user_id: user,
-         targets: rows
+         direction: cast.direction,
+         broker_url: values["broker_url"],
+         organization_id: blank_nil(values["organization_id"]),
+         environment_id: blank_nil(values["environment_id"]),
+         destination: values["destination"],
+         proxy_user_id: String.downcase(values["proxy_user_id"]),
+         targets: cast.targets
        })}
     else
-      {:error, message} -> {:error, ["Anypoint MQ: " <> message]}
+      {:error, errors}
     end
   end
 
-  def init(_settings), do: {:error, ["Anypoint MQ: settings are an object"]}
+  defp other_operations_keys(raw, operation) do
+    for key <- Map.keys(raw),
+        key in @operation_keys,
+        key not in operation_keys(operation),
+        do: SettingError.new([key], "#{key} is not a setting of a #{operation} step")
+  end
 
-  defp operation(%{"operation" => operation}) when operation in @operations, do: {:ok, operation}
+  defp settle_ids(operation, values) when operation in ~w(ack nack) do
+    for key <- ~w(message_id lock_id),
+        blank_nil(values[key]) == nil,
+        do: SettingError.new([key], "#{key} is required", rule: :required)
+  end
 
-  defp operation(%{"operation" => other}),
-    do: {:error, "operation #{inspect(other)} is not one of #{Enum.join(@operations, ", ")}"}
+  defp settle_ids(_operation, _values), do: []
 
-  defp operation(_settings),
-    do: {:error, "operation is required: one of #{Enum.join(@operations, ", ")}"}
-
-  defp known_keys(settings, operation) do
-    case Map.keys(settings) -- (@common ++ operation_keys(operation)) do
-      [] ->
-        :ok
-
-      unknown ->
-        {:error, "a #{operation} step does not take #{Enum.join(Enum.sort(unknown), ", ")}"}
+  # A literal is checked here; one with a reference when it is resolved.
+  defp broker_url_error(url) when is_binary(url) do
+    with false <- template?(url),
+         {:error, message} <- Broker.check_url(url) do
+      [SettingError.new(["broker_url"], message)]
+    else
+      _template_or_url -> []
     end
   end
 
-  defp direction(direction) when direction in @directions do
-    case direction do
-      "answer" -> {:ok, :answer, :answer}
-      side -> {:ok, String.to_existing_atom(side), String.to_existing_atom(side)}
+  defp broker_url_error(_absent), do: []
+
+  defp destination_error(destination) when is_binary(destination) do
+    if not template?(destination) and byte_size(destination) > @max_destination,
+      do: [
+        SettingError.new(["destination"], "destination must be at most #{@max_destination} bytes")
+      ],
+      else: []
+  end
+
+  defp destination_error(_absent), do: []
+
+  # A row with neither a name nor a value is one the editor just added, and
+  # is left out; any other needs a name no earlier row has. Each row is
+  # `{row, stored_index}` (`Settings.rows/2`), so an error is keyed at the
+  # row's stored place even when a lenient load left an earlier row out.
+  defp property_errors("publish", rows) do
+    rows
+    |> Enum.reject(fn {row, _index} -> blank_property?(row) end)
+    |> Enum.reduce({[], MapSet.new()}, fn {row, index}, {errors, seen} ->
+      name = row["name"]
+
+      cond do
+        name == "" ->
+          {[SettingError.new(["properties", index, "name"], "name is required") | errors], seen}
+
+        MapSet.member?(seen, name) ->
+          error =
+            SettingError.new(["properties", index, "name"], "name #{name} is given twice")
+
+          {[error | errors], seen}
+
+        true ->
+          {errors, MapSet.put(seen, name)}
+      end
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
+  defp property_errors(_operation, _rows), do: []
+
+  defp blank_property?(row), do: row["name"] == "" and row["value"] == ""
+
+  # A To row of an output the operation does not produce, keyed at its
+  # stored place.
+  defp target_errors(raw, %Settings{targets: rows} = cast, operation) when is_list(rows) do
+    names = MapSet.new(operation_outputs(operation), & &1.name)
+    indexes = for {_row, index} <- Settings.rows(cast, ["targets"]), do: index
+
+    for {%{output: output}, place} <- Enum.with_index(rows),
+        index = Enum.at(indexes, place, place),
+        not MapSet.member?(names, output) do
+      key = if Map.has_key?(raw, "targets"), do: ["targets", index, "output"], else: ["target"]
+
+      SettingError.new(key, "a #{operation} step has no output #{output}", role: :targets)
     end
   end
 
-  defp direction(nil),
-    do: {:error, "a step needs a direction (its section gives it)"}
+  defp target_errors(_raw, _cast, _operation), do: []
 
-  defp direction(other),
-    do: {:error, "direction #{inspect(other)} is not one of #{Enum.join(@directions, ", ")}"}
-
-  # Empty is left to a Configuration step (the runner fails the step
-  # `not_configured` when none sets it). A literal is checked here; one
-  # with a reference when it is resolved.
-  defp broker_url(nil), do: {:ok, nil}
-
-  defp broker_url(url) when is_binary(url) do
-    url = String.trim(url)
-
-    cond do
-      url == "" -> {:ok, nil}
-      template?(url) -> {:ok, url}
-      true -> Broker.check_url(url)
-    end
+  defp operation_opts("publish", %Settings{values: values} = cast) do
+    %{
+      source: Map.get(cast.locations, ["source"]) || own_body(cast.direction),
+      message_id: blank_nil(values["message_id"]),
+      message_group_id: blank_nil(values["message_group_id"]),
+      delivery_delay_ms: values["delivery_delay_ms"],
+      properties: properties(cast)
+    }
   end
 
-  defp broker_url(_other), do: {:error, "broker_url is a URL"}
-
-  defp optional_text(settings, key, max) do
-    case Map.get(settings, key) do
-      nil -> {:ok, nil}
-      text when is_binary(text) -> text |> String.trim() |> checked_text(key, max)
-      _other -> {:error, "#{key} is text"}
-    end
+  defp operation_opts("consume", %Settings{values: values}) do
+    %{
+      polling_time_ms: values["polling_time_ms"],
+      batch_size: values["batch_size"],
+      lock_ttl_ms: values["lock_ttl_ms"],
+      when_empty: String.to_existing_atom(values["when_empty"]),
+      ack: String.to_existing_atom(values["ack"])
+    }
   end
 
-  defp checked_text("", _key, _max), do: {:ok, nil}
-
-  defp checked_text(text, key, max) do
-    if byte_size(text) > max,
-      do: {:error, "#{key} is at most #{max} bytes"},
-      else: {:ok, text}
-  end
-
-  defp required_text(settings, key, max, what) do
-    case optional_text(settings, key, max) do
-      {:ok, nil} -> {:error, "#{key} is required: #{what}"}
-      other -> other
-    end
-  end
-
-  defp destination(destination) when is_binary(destination) do
-    case String.trim(destination) do
-      "" ->
-        {:error, "destination is required: the queue or exchange"}
-
-      text ->
-        if not template?(text) and byte_size(text) > @max_destination,
-          do: {:error, "destination is at most #{@max_destination} bytes"},
-          else: {:ok, text}
-    end
-  end
-
-  defp destination(nil), do: {:error, "destination is required: the queue or exchange"}
-  defp destination(_other), do: {:error, "destination is text"}
-
-  defp proxy_user(id) when is_binary(id) do
-    id = String.trim(id)
-
-    if Regex.match?(@uuid, id),
-      do: {:ok, String.downcase(id)},
-      else: {:error, "proxy_user_id is not a proxy user's id"}
-  end
-
-  defp proxy_user(_none),
-    do: {:error, "proxy_user_id is required: the proxy user the calls are made as"}
-
-  defp operation_opts("publish", settings, direction, access) do
-    with {:ok, source} <- source(settings, direction, access),
-         {:ok, message_id} <- optional_text(settings, "message_id", @max_id),
-         {:ok, group} <- optional_text(settings, "message_group_id", @max_id),
-         {:ok, delay} <- number(settings, "delivery_delay_ms", nil),
-         {:ok, properties} <- properties(Map.get(settings, "properties")) do
-      {:ok,
-       %{
-         source: source,
-         message_id: message_id,
-         message_group_id: group,
-         delivery_delay_ms: delay,
-         properties: properties
-       }}
-    end
-  end
-
-  defp operation_opts("consume", settings, _direction, _access) do
-    with {:ok, polling} <- number(settings, "polling_time_ms", @default_polling_time_ms),
-         {:ok, batch} <- number(settings, "batch_size", @default_batch_size),
-         {:ok, lock_ttl} <- number(settings, "lock_ttl_ms", @default_lock_ttl_ms),
-         {:ok, when_empty} <- choice(settings, "when_empty", @when_empty),
-         {:ok, ack} <- choice(settings, "ack", @ack_modes) do
-      {:ok,
-       %{
-         polling_time_ms: polling,
-         batch_size: batch,
-         lock_ttl_ms: lock_ttl,
-         when_empty: when_empty,
-         ack: ack
-       }}
-    end
-  end
-
-  defp operation_opts(operation, settings, _direction, _access) when operation in ~w(ack nack) do
-    with {:ok, message_id} <-
-           required_text(settings, "message_id", @max_id, "the message's id"),
-         {:ok, lock_id} <-
-           required_text(settings, "lock_id", @max_id, "the lock its consume took") do
-      {:ok, %{message_id: message_id, lock_id: lock_id}}
-    end
-  end
+  defp operation_opts(_ack_or_nack, %Settings{values: values}),
+    do: %{message_id: values["message_id"], lock_id: values["lock_id"]}
 
   # Left out, the source is the side's own body: the request's in Before
   # and an Implementation, the response's in After.
-  defp source(settings, direction, access) do
-    case Map.get(settings, "source") do
-      nil ->
-        {:ok, own_body(direction)}
-
-      %{} = raw ->
-        with {:ok, location} <- Location.parse(raw),
-             :ok <- Location.allowed(location, access, :read) do
-          {:ok, location}
-        else
-          {:error, message} -> {:error, "source: " <> message}
-        end
-
-      _other ->
-        {:error, "source is a place of the exchange"}
-    end
-  end
-
   defp own_body(direction),
     do: %{in: Location.own_body(Location.phase_side(direction)), path: nil}
 
-  defp number(settings, key, default) do
-    case Map.get(settings, key) do
-      nil ->
-        {:ok, default}
-
-      value when is_integer(value) ->
-        {min, max} = range(key)
-
-        if value in min..max,
-          do: {:ok, value},
-          else: {:error, "#{key} is #{min} to #{max}"}
-
-      other ->
-        {:error, "#{key} is a whole number, not #{inspect(other)}"}
-    end
-  end
-
-  defp choice(settings, key, values) do
-    case Map.get(settings, key) do
-      nil -> {:ok, String.to_existing_atom(hd(values))}
-      value when is_binary(value) -> choice_value(value, key, values)
-      other -> {:error, "#{key} #{inspect(other)} is not one of #{Enum.join(values, ", ")}"}
-    end
-  end
-
-  defp choice_value(value, key, values) do
-    if value in values,
-      do: {:ok, String.to_existing_atom(value)},
-      else: {:error, "#{key} #{inspect(value)} is not one of #{Enum.join(values, ", ")}"}
-  end
-
-  defp properties(nil), do: {:ok, []}
-
-  defp properties(list) when is_list(list) and length(list) > @max_properties,
-    do: {:error, "a message takes at most #{@max_properties} properties"}
-
   # Each property as `{name, value, index}`, `index` its place in the
-  # stored list, which its value's template is resolved at. A row with
-  # neither a name nor a value is one the editor just added, and is left out.
-  defp properties(list) when is_list(list) do
-    list
-    |> Enum.with_index()
-    |> Enum.reject(fn {entry, _index} -> blank_property?(entry) end)
-    |> Enum.reduce_while({:ok, []}, fn {entry, index}, {:ok, acc} ->
-      at = index + 1
-
-      case property(entry) do
-        {:ok, {name, value}} ->
-          if List.keymember?(acc, name, 0),
-            do: {:halt, {:error, "property #{at}: #{name} is named twice"}},
-            else: {:cont, {:ok, [{name, value, index} | acc]}}
-
-        {:error, message} ->
-          {:halt, {:error, "property #{at}: #{message}"}}
-      end
-    end)
-    |> case do
-      {:ok, pairs} -> {:ok, Enum.reverse(pairs)}
-      error -> error
-    end
+  # stored list, which its value's template is resolved at. A lenient load
+  # keeps only the valid rows, so the index comes from `Settings.rows/2`.
+  defp properties(cast) do
+    for {row, index} <- Settings.rows(cast, ["properties"]),
+        not blank_property?(row),
+        do: {row["name"], row["value"], index}
   end
 
-  defp properties(_other), do: {:error, "properties is a list of {name, value}"}
+  defp blank_nil(nil), do: nil
 
-  defp blank_property?(%{"name" => name, "value" => value})
-       when is_binary(name) and is_binary(value),
-       do: String.trim(name) == "" and value == ""
-
-  defp blank_property?(_entry), do: false
-
-  defp property(%{"name" => name, "value" => value}) when is_binary(name) and is_binary(value) do
-    case String.trim(name) do
-      "" -> {:error, "a property needs a name"}
-      name when byte_size(name) > @max_id -> {:error, "a name is at most #{@max_id} bytes"}
-      name -> {:ok, {name, value}}
-    end
-  end
-
-  defp property(%{"name" => _name}), do: {:error, "a property's value is text"}
-  defp property(_entry), do: {:error, "a property is a {name, value} object"}
-
-  defp rows(settings, access) do
-    case Targets.parse(settings, outputs(), access) do
-      {:ok, rows} -> {:ok, rows}
-      {:error, message} -> {:error, message}
+  defp blank_nil(text) when is_binary(text) do
+    case String.trim(text) do
+      "" -> nil
+      _text -> text
     end
   end
 
@@ -584,15 +481,17 @@ defmodule Alternera.Plugins.AnypointMq do
         type: :enum,
         required: true,
         values: @operations,
+        label: "Operation",
         description:
           "What the step does: `publish` one message, `consume` messages from a queue (a long poll), `ack` a consumed message (deletes it) or `nack` it (releases its lock, so it is delivered again)."
       },
       %{
         key: "direction",
-        type: :enum,
+        type: :direction,
         required: true,
-        values: ~w(request response),
-        description: "The side the step runs on; its section gives it."
+        allows: [:request, :response, :answer],
+        description:
+          "The side the step runs on; its section gives it: `request` (Before), `response` (After) or `answer` (an Implementation of own steps, which reads the request and writes the response it makes)."
       },
       %{
         key: "broker_url",
@@ -601,6 +500,7 @@ defmodule Alternera.Plugins.AnypointMq do
         role: :template,
         secrecy: :plain,
         template_label: "broker URL",
+        trim: true,
         description:
           "The broker's REST API, `https://mq-<region>.anypoint.mulesoft.com/api/v1`. A Configuration step may set it for every step after it."
       },
@@ -611,6 +511,8 @@ defmodule Alternera.Plugins.AnypointMq do
         role: :template,
         secrecy: :plain,
         template_label: "organization id",
+        trim: true,
+        max_length: @max_id,
         description:
           "The Anypoint organization (business group) id. A Configuration step may set it."
       },
@@ -621,6 +523,8 @@ defmodule Alternera.Plugins.AnypointMq do
         role: :template,
         secrecy: :plain,
         template_label: "environment id",
+        trim: true,
+        max_length: @max_id,
         description: "The Anypoint environment id. A Configuration step may set it."
       },
       %{
@@ -631,6 +535,8 @@ defmodule Alternera.Plugins.AnypointMq do
         role: :template,
         secrecy: :plain,
         template_label: "destination",
+        trim: true,
+        min_length: 1,
         description:
           "The queue (publish, consume, ack, nack) or message exchange (publish) the step works on, at most #{@max_destination} bytes."
       },
@@ -639,17 +545,16 @@ defmodule Alternera.Plugins.AnypointMq do
         configurable: false,
         type: :string,
         required: true,
+        trim: true,
+        pattern: @uuid,
         description:
           "The proxy user the calls are made as: one of the tenant's, active, with \"Pipelines may act as this user\" granted. The calls carry the token of the tenant's auth profile for the broker's host."
       },
-      Map.put(
-        Location.schema_field(
-          "source",
-          "publish: the place whose value is the message body (the side's body when left out); a value that is not text is sent as JSON.",
-          false
-        ),
-        :role,
-        :location
+      Location.schema_field(
+        "source",
+        "publish: the place whose value is the message body (the side's body when left out); a value that is not text is sent as JSON.",
+        required: false,
+        role: :location
       ),
       %{
         key: "message_id",
@@ -659,6 +564,8 @@ defmodule Alternera.Plugins.AnypointMq do
         role: :template,
         secrecy: :plain,
         template_label: "message id",
+        trim: true,
+        max_length: @max_id,
         description:
           "publish: the message's id, a new UUID when left out. ack, nack (required): the id of the consumed message, `${input.item.message_id}` in a For each over a consume's messages."
       },
@@ -670,6 +577,8 @@ defmodule Alternera.Plugins.AnypointMq do
         role: :template,
         secrecy: :plain,
         template_label: "lock id",
+        trim: true,
+        max_length: @max_id,
         description:
           "ack, nack (required): the lock the consume took on the message, `${input.item.lock_id}` in a For each over a consume's messages."
       },
@@ -681,6 +590,8 @@ defmodule Alternera.Plugins.AnypointMq do
         role: :template,
         secrecy: :plain,
         template_label: "message group id",
+        trim: true,
+        max_length: @max_id,
         description: "publish: the message group, for a FIFO queue."
       },
       %{
@@ -689,6 +600,7 @@ defmodule Alternera.Plugins.AnypointMq do
         type: :integer,
         required: false,
         range: @delivery_delay_ms,
+        label: "Delivery delay (ms)",
         description: "publish: how long the queue holds the message before it delivers it."
       },
       %{
@@ -696,10 +608,18 @@ defmodule Alternera.Plugins.AnypointMq do
         configurable: false,
         type: :list,
         required: false,
+        max_items: @max_properties,
         item_label: "property",
         item: %{
           fields: [
-            %{key: "name", type: :string, required: true, description: "The property's name."},
+            %{
+              key: "name",
+              type: :string,
+              required: true,
+              trim: true,
+              max_length: @max_id,
+              description: "The property's name."
+            },
             %{
               key: "value",
               type: :string,
@@ -719,8 +639,10 @@ defmodule Alternera.Plugins.AnypointMq do
         type: :integer,
         required: false,
         range: @polling_time_ms,
+        default: @default_polling_time_ms,
+        label: "Polling time (ms)",
         description:
-          "message: how long the broker waits for a message before it answers with none (default #{@default_polling_time_ms}). Cut to the step's time left."
+          "consume: how long the broker waits for a message before it answers with none (default #{@default_polling_time_ms}). Cut to the step's time left."
       },
       %{
         key: "batch_size",
@@ -728,8 +650,10 @@ defmodule Alternera.Plugins.AnypointMq do
         type: :integer,
         required: false,
         range: @batch_size,
+        default: @default_batch_size,
+        label: "Batch size",
         description:
-          "message: the most messages one poll brings (default #{@default_batch_size})."
+          "consume: the most messages one poll brings (default #{@default_batch_size})."
       },
       %{
         key: "lock_ttl_ms",
@@ -737,8 +661,10 @@ defmodule Alternera.Plugins.AnypointMq do
         type: :integer,
         required: false,
         range: @lock_ttl_ms,
+        default: @default_lock_ttl_ms,
+        label: "Lock time (ms)",
         description:
-          "message: how long each message stays locked to this consumer before the queue delivers it again (default #{@default_lock_ttl_ms}). It must cover the work on a message and its ack."
+          "consume: how long each message stays locked to this consumer before the queue delivers it again (default #{@default_lock_ttl_ms}). It must cover the work on a message and its ack."
       },
       %{
         key: "when_empty",
@@ -746,8 +672,9 @@ defmodule Alternera.Plugins.AnypointMq do
         type: :enum,
         required: false,
         values: @when_empty,
+        default: "return",
         description:
-          "message: what a poll that brought no message does: `return` (default) ends the pipeline with nothing, which a trigger's run counts as empty; `continue` goes on with no messages."
+          "consume: what a poll that brought no message does: `return` (default) ends the pipeline with nothing, which a trigger's run counts as empty; `continue` goes on with no messages."
       },
       %{
         key: "ack",
@@ -755,12 +682,13 @@ defmodule Alternera.Plugins.AnypointMq do
         type: :enum,
         required: false,
         values: @ack_modes,
+        default: "manual",
         description:
-          "message: `manual` (default) leaves acknowledging to later steps, so a message whose work fails is delivered again; `immediate` acknowledges the messages as they arrive (at most once)."
+          "consume: `manual` (default) leaves acknowledging to later steps, so a message whose work fails is delivered again; `immediate` acknowledges the messages as they arrive (at most once)."
       },
       Targets.schema_field(
         outputs(),
-        "A consume's `messages` (default), `message` and `count`; a publish's, ack's or nack's `message_id`; every operation's `status`."
+        "Only the operation's own: a consume's `messages` (default), `message` and `count`; a publish's, ack's or nack's `message_id`; every operation's `status`."
       )
     ]
   end

@@ -33,19 +33,24 @@ defmodule Alternera.Plugins.AnypointMq.Source do
       the lock, `DELETE …/messages/locks`, so it comes back at once. The
       proxy's runner settles a reject as a retry with a delay
       (`Verdict.settle_as/4`), and the queue's dead-letter queue moves the
-      message on after its delivery limit.
+      message on after its delivery limit;
+    * extend: a hold kept alive (`extend_hold`) is the same lock change,
+      `PATCH …/messages/locks` with the new hold as each lock's `ttl`.
 
   The broker's API documents the lock's `ttl` in seconds, at most 12 hours,
-  while a receive's `lockTtl` is in milliseconds; the delay is sent in
-  whole seconds, rounded up, at least 1 and at most 43 200. That has been
-  read from the API's description, not tried against a broker.
+  while a receive's `lockTtl` is in milliseconds; the delay or hold is sent
+  in whole seconds, rounded up, at least 1 and at most 43 200. That, and
+  that the broker counts the new time to live from the call (which
+  `extend/2` relies on), has been read from the API's description, not
+  tried against a broker.
 
-  A batch answered with each entry's `status` settles each by its own
-  (matched by message and lock), one the answer leaves out by the 2xx
-  unless the answer names a failure; the
-  ack and nack batches are documented to answer one `status` for all, which
-  then settles every entry alike. A `401` drops the token and calls once
-  more with a new one.
+  An entry is settled only where the answer says so: a batch answered with
+  each entry's `status` settles each by its own (matched by message and
+  lock); the ack and nack batches are documented to answer one `status`
+  for all, which then settles every entry alike. An entry the answer does
+  not name `successful` (left out, no status, an empty answer) answers
+  `invalid_response`, and its message comes back when its lock lapses. A
+  `401` drops the token and calls once more with a new one.
 
   A message's `id` is its `messageId`, its `handle` `%{"message_id",
   "lock_id"}`, `receive_count` its `deliveryCount` and `sent_at` its
@@ -62,6 +67,8 @@ defmodule Alternera.Plugins.AnypointMq.Source do
 
   alias Alternera.Plugin.Provisional.Outbound
   alias Alternera.Plugin.Provisional.Source, as: Contract
+  alias Alternera.Plugin.SettingError
+  alias Alternera.Plugin.Settings
   alias Alternera.Plugins.AnypointMq.Wire
 
   # The broker's own limits: messages a receive or a batch takes, the
@@ -77,7 +84,6 @@ defmodule Alternera.Plugins.AnypointMq.Source do
   # A settle's call.
   @settle_timeout_ms 10_000
   @variable "{{"
-  @segments ~w(organization_id environment_id destination)
   @months ~w(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)
 
   @impl true
@@ -88,6 +94,8 @@ defmodule Alternera.Plugins.AnypointMq.Source do
         label: "Broker URL",
         type: :string,
         required: true,
+        trim: true,
+        min_length: 1,
         description:
           "The broker's REST API, `https://mq-<region>.anypoint.mulesoft.com/api/v1`, or a tenant variable `{{NAME}}` that holds it."
       },
@@ -96,6 +104,9 @@ defmodule Alternera.Plugins.AnypointMq.Source do
         label: "Organization id",
         type: :string,
         required: true,
+        trim: true,
+        min_length: 1,
+        max_length: Wire.max_segment(),
         description: "The Anypoint organization's id, often `{{MQ_ORG}}`."
       },
       %{
@@ -103,6 +114,9 @@ defmodule Alternera.Plugins.AnypointMq.Source do
         label: "Environment id",
         type: :string,
         required: true,
+        trim: true,
+        min_length: 1,
+        max_length: Wire.max_segment(),
         description: "The Anypoint environment's id, often `{{MQ_ENV}}`."
       },
       %{
@@ -110,63 +124,53 @@ defmodule Alternera.Plugins.AnypointMq.Source do
         label: "Queue",
         type: :string,
         required: true,
+        trim: true,
+        min_length: 1,
+        max_length: Wire.max_segment(),
         description: "The queue the trigger reads."
       }
     ]
   end
 
+  # The schema checks each is text, given, and a path segment of at most
+  # 256 bytes; a literal broker URL is checked here, one a tenant variable
+  # fills when the source opens.
   @impl true
-  def source_init(settings) when is_map(settings) do
-    checks = [
-      broker_url(Map.get(settings, "broker_url"))
-      | Enum.map(@segments, &segment(&1, Map.get(settings, &1)))
-    ]
+  def source_init(settings) do
+    schema = source_schema()
 
-    case for({:error, message} <- checks, do: message) do
-      [] ->
-        [{:ok, url}, {:ok, org}, {:ok, env}, {:ok, destination}] = checks
-
-        {:ok,
-         %{broker_url: url, organization_id: org, environment_id: env, destination: destination}}
-
-      messages ->
-        {:error, messages}
+    with {:ok, %Settings{values: values}} <-
+           Settings.cast_schema(schema, settings, configurable: []),
+         :ok <- literal_url(values["broker_url"]) do
+      {:ok,
+       %{
+         broker_url: values["broker_url"],
+         organization_id: values["organization_id"],
+         environment_id: values["environment_id"],
+         destination: values["destination"]
+       }}
+    else
+      {:error, errors} -> {:error, Enum.map(errors, &Settings.message(schema, &1))}
     end
   end
 
-  # As stored the URL may be a tenant variable, checked when it is filled.
-  defp broker_url(url) when is_binary(url) do
-    url = String.trim(url)
-
-    cond do
-      url == "" -> {:error, "broker_url is required: the broker's REST API"}
-      String.contains?(url, @variable) -> {:ok, url}
-      true -> Wire.check_url(url)
+  defp literal_url(url) do
+    with false <- String.contains?(url, @variable),
+         {:error, message} <- Wire.check_url(url) do
+      {:error, [SettingError.new(["broker_url"], message)]}
+    else
+      _variable_or_url -> :ok
     end
   end
-
-  defp broker_url(_url), do: {:error, "broker_url is required: the broker's REST API"}
-
-  defp segment(key, value) when is_binary(value) do
-    value = String.trim(value)
-
-    cond do
-      value == "" ->
-        {:error, "#{key} is required"}
-
-      byte_size(value) > Wire.max_segment() ->
-        {:error, "#{key} is over #{Wire.max_segment()} bytes"}
-
-      true ->
-        {:ok, value}
-    end
-  end
-
-  defp segment(key, _value), do: {:error, "#{key} is required"}
 
   @impl true
   def capabilities(_opts),
-    do: %{max_batch: @max_batch, max_wait_ms: @max_wait_ms, max_hold_ms: @max_lock_ms}
+    do: %{
+      max_batch: @max_batch,
+      max_wait_ms: @max_wait_ms,
+      max_hold_ms: @max_lock_ms,
+      extend_hold: true
+    }
 
   @impl true
   def open(opts, context) do
@@ -187,16 +191,24 @@ defmodule Alternera.Plugins.AnypointMq.Source do
   # A setting with its tenant variables filled in, checked again: a
   # variable may have held anything.
   defp filled(key, value) do
+    value = String.trim(value)
+
     checked =
       cond do
+        value == "" ->
+          {:error, "#{key} is empty once its variables are filled"}
+
         String.contains?(value, @variable) ->
           {:error, "#{key} holds a tenant variable that is not set"}
 
         key == :broker_url ->
           Wire.check_url(value)
 
+        byte_size(value) > Wire.max_segment() ->
+          {:error, "#{key} is over #{Wire.max_segment()} bytes"}
+
         true ->
-          segment(Atom.to_string(key), value)
+          {:ok, value}
       end
 
     case checked do
@@ -342,6 +354,19 @@ defmodule Alternera.Plugins.AnypointMq.Source do
     {:ok, Enum.map(verdicts, fn {handle, _verdict} -> {handle, Map.fetch!(answers, handle)} end)}
   end
 
+  # Lengthening a hold is a change of the lock's time to live, as a
+  # retry's delay is; the broker counts it from the call.
+  @impl true
+  def extend(session, holds) do
+    answers =
+      holds
+      |> Enum.map(fn {handle, hold_ms} -> {handle, {:retry, hold_ms}} end)
+      |> Enum.chunk_every(@max_batch)
+      |> Enum.flat_map(&settle_batch(session, :delay, &1))
+
+    {:ok, answers}
+  end
+
   defp kind({_handle, :ack}), do: :ack
   defp kind({_handle, {:retry, delay}}) when is_integer(delay) and delay > 0, do: :delay
   defp kind({_handle, _now_or_reject}), do: :release
@@ -385,44 +410,31 @@ defmodule Alternera.Plugins.AnypointMq.Source do
   # A delay in whole seconds, rounded up, within what the broker takes.
   defp ttl_s({:retry, ms}), do: ms |> Kernel.+(999) |> div(1000) |> max(1) |> min(@max_ttl_s)
 
-  # Each entry by its own status where the answer gives one (a list naming
-  # its message, by its lock too when the list gives locks: one message can
-  # be held under two locks after one lapsed), else every entry by the
-  # answer's one status; an answer with no status (an empty one) is the
-  # broker's 2xx alone, and so is a list that names no failure for an entry
-  # it does not name.
+  # Settled only where the answer says so: each entry by the status of the
+  # list entry that names it (by its lock too when the list gives locks:
+  # one message can be held under two locks after one lapsed), or every
+  # entry by one object's status, the shape the API documents for its ack
+  # and nack batches. An entry the answer does not name `successful` (left
+  # out, named with no status, an empty answer) settled nothing the source
+  # can vouch for: it answers `invalid_response`, and the message comes
+  # back when its lock lapses.
   defp settled(entries, body, action) do
     case Wire.decode(body) do
       {:ok, list} when is_list(list) ->
         rows = Enum.filter(list, &is_map/1)
-        failed? = Enum.any?(rows, &match?(%{"status" => "failure"}, &1))
 
         Enum.map(entries, fn {handle, _verdict} ->
           case named(rows, handle) do
-            %{} = entry ->
-              {handle, status(entry, action, handle["message_id"])}
-
-            nil when failed? ->
-              {handle,
-               {:error, "invalid_response",
-                "the broker's answer to the #{action} names a failure but not this message"}}
-
-            nil ->
-              {handle, :ok}
+            %{} = entry -> {handle, status(entry, action, handle["message_id"])}
+            nil -> {handle, unvouched(action)}
           end
         end)
 
       {:ok, %{} = one} ->
         all(entries, status(one, action, nil))
 
-      {:ok, nil} ->
-        all(entries, :ok)
-
-      {:ok, _other} ->
-        all(
-          entries,
-          {:error, "invalid_response", "the broker's answer to the #{action} is not a status"}
-        )
+      {:ok, _empty_or_other} ->
+        all(entries, unvouched(action))
 
       {:error, message} ->
         all(
@@ -431,6 +443,11 @@ defmodule Alternera.Plugins.AnypointMq.Source do
         )
     end
   end
+
+  defp unvouched(action),
+    do:
+      {:error, "invalid_response",
+       "the broker's answer to the #{action} does not name it settled"}
 
   defp named(rows, %{"message_id" => id, "lock_id" => lock}) do
     Enum.find(rows, &match?(%{"messageId" => ^id, "lockId" => ^lock}, &1)) ||
@@ -450,7 +467,8 @@ defmodule Alternera.Plugins.AnypointMq.Source do
      "the broker refused the #{action}#{named}: #{entry["statusMessage"] || "failure"}"}
   end
 
-  defp status(_successful, _action, _id), do: :ok
+  defp status(%{"status" => "successful"}, _action, _id), do: :ok
+  defp status(_no_status, action, _id), do: unvouched(action)
 
   defp all(entries, result), do: Enum.map(entries, fn {handle, _verdict} -> {handle, result} end)
 

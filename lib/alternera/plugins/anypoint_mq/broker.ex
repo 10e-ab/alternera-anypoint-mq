@@ -14,7 +14,9 @@ defmodule Alternera.Plugins.AnypointMq.Broker do
     * nack: `DELETE …/messages/<message id>/locks/<lock id>`.
 
   An ack's or nack's answer carries `status`, `"successful"` or
-  `"failure"`.
+  `"failure"`. An immediate consume goes on with the messages the batch
+  ack did not refuse, since those are gone from the queue, and fails
+  `mq_failure` only when it refused them all.
 
   Each call goes out through `Plugin.Provisional.Outbound` as the step's
   proxy user, with the `Authorization` the tenant's auth profile for its
@@ -24,6 +26,8 @@ defmodule Alternera.Plugins.AnypointMq.Broker do
   broker fails the step `timeout` with its call recorded rather than the
   runner stopping it.
   """
+
+  require Logger
 
   alias Alternera.Plugin.Inputs
   alias Alternera.Plugin.Location
@@ -133,28 +137,47 @@ defmodule Alternera.Plugins.AnypointMq.Broker do
     case send_call(ack, opts, context, deadline) do
       {:ok, response, more} ->
         summary =
-          Map.merge(summary, %{
-            calls: calls_summary(calls ++ more),
-            outbound_us: outbound_us(calls ++ more),
-            acked: outputs["count"]
-          })
+          Map.merge(summary, %{calls: calls ++ more, outbound_us: outbound_us(calls ++ more)})
 
-        case batch_outcome(response) do
-          :ok ->
-            {:ok, [], summary, %{outputs: outputs, record: record}}
-
-          {:error, type, message} ->
-            {:error, type, message, failure(summary, response.status)}
-        end
+        response
+        |> batch_outcome(outputs["messages"], summary.destination)
+        |> settle_acks(outputs, summary, record, response.status)
 
       {:error, type, message, more, status} ->
-        summary = %{summary | calls: calls_summary(calls ++ more)}
+        summary = %{summary | calls: calls ++ more}
         {:error, type, message, failure(summary, status)}
     end
   end
 
   defp finish(_opts, outputs, summary, record, _context, _deadline, _calls),
     do: {:ok, [], summary, %{outputs: outputs, record: record}}
+
+  # A message the broker acked is gone from the queue, so the step goes on
+  # with every one it acked, even when it refused some: failing would lose
+  # those. A refused one stays locked until its lock lapses, then comes
+  # again. Only a batch it acked none of fails the step.
+  defp settle_acks({:ok, acked, []}, outputs, summary, record, _status),
+    do: {:ok, [], Map.put(summary, :acked, length(acked)), %{outputs: outputs, record: record}}
+
+  defp settle_acks({:ok, [], [first | _] = refused}, _outputs, summary, _record, status) do
+    {:error, "mq_failure",
+     "the broker refused all #{length(refused)} acks: #{first["statusMessage"] || "failure"}",
+     failure(summary, status)}
+  end
+
+  defp settle_acks({:ok, acked, [first | _] = refused}, outputs, summary, record, _status) do
+    Logger.warning(
+      "Anypoint MQ step: the broker refused #{length(refused)} of #{length(refused) + length(acked)} " <>
+        "acks of #{summary.destination} (#{first["statusMessage"] || "failure"}); " <>
+        "the step goes on with the #{length(acked)} it acked, the rest come again"
+    )
+
+    summary = Map.merge(summary, %{acked: length(acked), ack_refused: length(refused)})
+    {:ok, [], summary, %{outputs: consumed(acked, outputs["status"]), record: record}}
+  end
+
+  defp settle_acks({:error, type, message}, _outputs, summary, _record, status),
+    do: {:error, type, message, failure(summary, status)}
 
   defp failure(summary, status) do
     extra = %{calls: summary.calls, outbound_us: summary.outbound_us}
@@ -167,13 +190,11 @@ defmodule Alternera.Plugins.AnypointMq.Broker do
       destination: call.destination,
       base: call.base,
       status: status,
-      calls: calls_summary(calls),
+      calls: calls,
       outbound_us: outbound_us(calls),
       fingerprint: fingerprint(call, opts)
     }
   end
-
-  defp calls_summary(calls), do: Enum.map(calls, &Map.delete(&1, :raw_time_us))
 
   defp outbound_us(calls), do: calls |> Enum.map(&Map.get(&1, :time_us, 0)) |> Enum.sum()
 
@@ -618,26 +639,56 @@ defmodule Alternera.Plugins.AnypointMq.Broker do
     end
   end
 
-  defp batch_outcome(%{status: status, body: body}) when status not in 200..299,
-    do: {:error, "http_status", "the broker answered the ack #{status}#{Wire.shown(body)}"}
+  # `{:ok, acked, refused}`: the messages the broker acked, and the
+  # `failure` entries it answered for the rest. A list names each entry by
+  # its `messageId` (and `lockId`, where it gives one); one object is the
+  # batch's one status, as the API documents the answer: a failure there
+  # refuses every message, unless it names one, when it refuses that one.
+  # A message the answer does not name as refused counts as acked, an
+  # answer that is not JSON too: the call was answered 2xx, and keeping
+  # one the broker did delete is safer than losing it from the outputs.
+  defp batch_outcome(%{status: status, body: body}, _messages, _destination)
+       when status not in 200..299,
+       do: {:error, "http_status", "the broker answered the ack #{status}#{Wire.shown(body)}"}
 
-  defp batch_outcome(%{body: body}) do
-    failures =
-      case Wire.decode(body) do
-        {:ok, list} when is_list(list) -> Enum.filter(list, &match?(%{"status" => "failure"}, &1))
-        {:ok, %{"status" => "failure"} = one} -> [one]
-        _other -> []
-      end
+  defp batch_outcome(%{body: body}, messages, destination) do
+    case Wire.decode(body) do
+      {:ok, list} when is_list(list) ->
+        refused_by(list, messages)
 
-    case failures do
-      [] ->
-        :ok
+      {:ok, %{"status" => "failure", "messageId" => id} = one} when is_binary(id) ->
+        refused_by([one], messages)
 
-      [first | _] = all ->
-        {:error, "mq_failure",
-         "the broker refused #{length(all)} of the acks: #{first["statusMessage"] || "failure"}"}
+      {:ok, %{"status" => "failure"} = one} ->
+        {:ok, [], Enum.map(messages, fn _message -> one end)}
+
+      {:ok, _successful_or_empty} ->
+        {:ok, messages, []}
+
+      {:error, reason} ->
+        Logger.warning(
+          "Anypoint MQ step: the broker's 2xx answer to the ack of #{destination} #{reason}; " <>
+            "the step goes on with every message"
+        )
+
+        {:ok, messages, []}
     end
   end
+
+  defp refused_by(answers, messages) do
+    failures = Enum.filter(answers, &match?(%{"status" => "failure"}, &1))
+
+    {refused, acked} =
+      Enum.split_with(messages, fn message -> Enum.any?(failures, &names?(&1, message)) end)
+
+    {:ok, acked, Enum.map(refused, &refusal(&1, failures))}
+  end
+
+  defp names?(entry, %{"message_id" => id, "lock_id" => lock}) do
+    Map.get(entry, "messageId") == id and Map.get(entry, "lockId", lock) == lock
+  end
+
+  defp refusal(message, failures), do: Enum.find(failures, &names?(&1, message))
 
   defp consumed(messages, status),
     do: %{
