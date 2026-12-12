@@ -25,7 +25,7 @@ defmodule Alternera.Plugins.AnypointMq do
         "broker_url" => "https://mq-us-east-1.anypoint.mulesoft.com/api/v1",
         "organization_id" => "{{MQ_ORG}}", "environment_id" => "{{MQ_ENV}}",
         "destination" => "orders",
-        "proxy_user_id" => "0192…",
+        "as_client_id" => "0192…",
         "batch_size" => 5}
 
   A source trigger (`Pipelines.Trigger`, mode message, source
@@ -38,7 +38,7 @@ defmodule Alternera.Plugins.AnypointMq do
 
   ## The calls
 
-  Every call goes to the forward side as the proxy user `proxy_user_id`
+  Every call goes to the forward side as the client `as_client_id`
   names (`Plugin.Provisional.Outbound`), as a Request step's does, and is
   recorded as an exchange of its own under the step's. It carries the
   token of the tenant's auth profile for the broker's host
@@ -85,7 +85,7 @@ defmodule Alternera.Plugins.AnypointMq do
     guide: "../../../docs/guide.md",
     name: "Anypoint MQ",
     description:
-      "Publishes a message to an Anypoint MQ queue or exchange, consumes messages from a queue with a long poll, or acknowledges or releases one. A source trigger can read a queue itself, its pipeline run once per message; a continuous trigger can run a pipeline that consumes with this step. The calls go out as a proxy user with the token of the tenant's auth profile for the broker.",
+      "Publishes a message to an Anypoint MQ queue or exchange, consumes messages from a queue with a long poll, or acknowledges or releases one. A source trigger can read a queue itself, its pipeline run once per message; a continuous trigger can run a pipeline that consumes with this step. The calls go out as a client with the token of the tenant's auth profile for the broker.",
     directional: true,
     stoppable: true,
     run_in_task: true,
@@ -132,7 +132,7 @@ defmodule Alternera.Plugins.AnypointMq do
   @max_id 256
   @max_properties 64
 
-  # A proxy user's id: a UUID in its hyphenated form, either case.
+  # A client's id: a UUID in its hyphenated form, either case.
   @uuid "\\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\z"
 
   @doc "The queue as a message source, for a source trigger (`AnypointMq.Source`)."
@@ -193,7 +193,7 @@ defmodule Alternera.Plugins.AnypointMq do
          organization_id: blank_nil(values["organization_id"]),
          environment_id: blank_nil(values["environment_id"]),
          destination: values["destination"],
-         proxy_user_id: String.downcase(values["proxy_user_id"]),
+         as_client_id: String.downcase(values["as_client_id"]),
          targets: cast.targets
        })}
     else
@@ -541,14 +541,14 @@ defmodule Alternera.Plugins.AnypointMq do
           "The queue (publish, consume, ack, nack) or message exchange (publish) the step works on, at most #{@max_destination} bytes."
       },
       %{
-        key: "proxy_user_id",
+        key: "as_client_id",
         configurable: false,
         type: :string,
         required: true,
         trim: true,
         pattern: @uuid,
         description:
-          "The proxy user the calls are made as: one of the tenant's, active, with \"Pipelines may act as this user\" granted. The calls carry the token of the tenant's auth profile for the broker's host."
+          "The client the calls are made as: one of the tenant's, active, with \"Pipelines may act as this client\" granted. The calls carry the token of the tenant's auth profile for the broker's host."
       },
       Location.schema_field(
         "source",

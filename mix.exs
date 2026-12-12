@@ -1,7 +1,7 @@
 defmodule AlterneraPluginAnypointMq.MixProject do
   use Mix.Project
 
-  @version "0.9.1"
+  @version "0.9.2"
   @source_url "https://github.com/10e-ab/alternera-anypoint-mq"
 
   def project do
@@ -29,8 +29,8 @@ defmodule AlterneraPluginAnypointMq.MixProject do
 
   defp deps do
     [
-      sdk(:alternera_plugin_sdk),
-      sdk(:alternera_plugin_editor),
+      sdk(:alternera_plugin_sdk, "~> 0.10.3"),
+      sdk(:alternera_plugin_editor, "~> 0.10.1"),
       {:jason, "~> 1.2"},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false}
     ]
@@ -59,10 +59,10 @@ defmodule AlterneraPluginAnypointMq.MixProject do
   # while a contract and this code change together. Overridden only from a
   # checkout, where the SDK's packages name each other by path: Hex refuses
   # to build a package with an overridden dependency.
-  defp sdk(app) do
+  defp sdk(app, requirement) do
     case System.get_env("ALTERNERA_SDK_PATH") do
       unset when unset in [nil, ""] ->
-        {app, "~> 0.10.0"}
+        {app, requirement}
 
       checkout ->
         # Absolute only: Mix evaluates a package's mix.exs from that package's

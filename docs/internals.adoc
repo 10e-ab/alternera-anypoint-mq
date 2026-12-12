@@ -21,7 +21,7 @@ the generated `init/1` and `load/1`): the types, `operation`,
 `when_empty` and `ack` as enums, the numeric ranges (`polling_time_ms` 0
 to 20000, `batch_size` 1 to 10, `lock_ttl_ms` 1000 to 86400000,
 `delivery_delay_ms` 0 to 900000, the broker's own limits) and the
-consume defaults, the ids' 256 bytes trimmed, `proxy_user_id` a UUID
+consume defaults, the ids' 256 bytes trimmed, `as_client_id` a UUID
 (`pattern`), `"direction"` a `:direction` field taking `request`,
 `response` or `answer` (an Implementation of own steps), the `source`
 location and the To rows, and at most 64 properties, each with a name.
@@ -50,7 +50,7 @@ body (`Location.own_body(Location.phase_side(dir))`), which
 
 `call/3` defers while the step is provisional, returns
 `Broker.would_call/3` on a dry run (`would_call` as `"METHOD url"`,
-`as_proxy_user_id`, `fingerprint`, `call`; nothing is sent), and
+`as_client_id`, `fingerprint`, `call`; nothing is sent), and
 otherwise `Broker.run/3`: build the call, send it, settle the answer.
 The base URL is `<broker_url>/organizations/<org>/environments/<env>`,
 each part resolved with `Inputs.resolve/2` and each path segment
@@ -77,7 +77,7 @@ resolves to nothing is `invalid_config`. The calls:
 
 `send_call` asks `Provisional.Credentials.for_call/3` for the token of
 the auth profile that matches the call's URL and sends the call through
-`Provisional.Outbound.call/3` as `{:proxy_user, proxy_user_id}`, with
+`Provisional.Outbound.call/3` as `{:client, as_client_id}`, with
 `redact_credentials?: true` so the recorded call shows `[REDACTED]` in
 place of the token, and the time the step has left less
 `call_reserve_ms/1` (500 ms, or a tenth of what is left when that is
@@ -132,9 +132,9 @@ the step after either changes. The step has no consumer loop of its
 own: a continuous trigger runs its pipeline again as soon as a run
 ends, and the long poll is what keeps an idle consumer from spinning.
 
-`PluginRegistry.proxy_user_plugin_ids/0` lists every plugin whose schema
-has a `proxy_user_id` field, so `ValidateSections`, `Exporter` and
-`Importer` check, name and re-point this step's proxy user as they do a
+`PluginRegistry.as_client_plugin_ids/0` lists every plugin whose schema
+has an `as_client_id` field, so `ValidateSections`, `Exporter` and
+`Importer` check, name and re-point this step's client as they do a
 Request step's.
 
 [[anypoint-mq-source]]
@@ -212,7 +212,7 @@ play the broker with stubs.
 Each call takes the token of the tenant's auth profile for the broker's
 host (`Wire.token/3`, `Credentials.for_call/3` with the source's context,
 whose tenant the host reads), goes out through `Provisional.Outbound` as
-the trigger's proxy user with `Source.call_context/2` and
+the trigger's client with `Source.call_context/2` and
 `redact_credentials?: true`, and on a `401` once more with a token
 fetched then. No token is `auth_failed` and nothing is sent. Which of
 the calls the proxy records is the trigger's `record_source_calls`

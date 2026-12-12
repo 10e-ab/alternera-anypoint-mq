@@ -34,7 +34,7 @@ defmodule Alternera.Plugins.AnypointMqContractTest do
         "organization_id" => "org-1",
         "environment_id" => "env-1",
         "destination" => "orders",
-        "proxy_user_id" => @user
+        "as_client_id" => @user
       },
       more
     )
@@ -48,14 +48,14 @@ defmodule Alternera.Plugins.AnypointMqContractTest do
         "organization_id" => "org-1",
         "environment_id" => "env-1",
         "destination" => "orders",
-        "proxy_user_id" => "0192f0c4-0000-7000-8000-000000000001",
+        "as_client_id" => "0192f0c4-0000-7000-8000-000000000001",
         "direction" => "request",
         "properties" => [%{"name" => "source", "value" => "${method}"}]
       },
       %{
         "operation" => "consume",
         "destination" => "orders",
-        "proxy_user_id" => "0192f0c4-0000-7000-8000-000000000001",
+        "as_client_id" => "0192f0c4-0000-7000-8000-000000000001",
         "direction" => "request",
         "batch_size" => 5,
         "targets" => [%{"output" => "messages", "to" => %{"in" => "vars", "name" => "msgs"}}]
@@ -63,7 +63,7 @@ defmodule Alternera.Plugins.AnypointMqContractTest do
       %{
         "operation" => "ack",
         "destination" => "orders",
-        "proxy_user_id" => "0192f0c4-0000-7000-8000-000000000001",
+        "as_client_id" => "0192f0c4-0000-7000-8000-000000000001",
         "direction" => "request",
         "message_id" => "${input.item.message_id}",
         "lock_id" => "${input.item.lock_id}"
@@ -119,9 +119,9 @@ defmodule Alternera.Plugins.AnypointMqContractTest do
       assert {:error, errors} =
                AnypointMq.init(
                  settings("consume", %{
-                   "batch_size" => "5",
+                   "batch_size" => "five",
                    "when_empty" => "stop",
-                   "proxy_user_id" => "nobody",
+                   "as_client_id" => "nobody",
                    "colour" => "red"
                  })
                )
@@ -130,9 +130,9 @@ defmodule Alternera.Plugins.AnypointMqContractTest do
                Enum.sort([
                  "batch_size must be a whole number from 1 to 10",
                  "when_empty must be return or continue",
-                 "proxy_user_id must match " <>
+                 "as_client_id must match " <>
                    hd(
-                     for %{key: "proxy_user_id", pattern: p} <- AnypointMq.settings_schema(),
+                     for %{key: "as_client_id", pattern: p} <- AnypointMq.settings_schema(),
                          do: p
                    ),
                  "colour is not a setting"
@@ -145,11 +145,11 @@ defmodule Alternera.Plugins.AnypointMqContractTest do
                 lock_ttl_ms: 120_000,
                 when_empty: :return,
                 ack: :manual,
-                proxy_user_id: "0192f0c4-0000-7000-8000-0000000000ab"
+                as_client_id: "0192f0c4-0000-7000-8000-0000000000ab"
               }} =
                AnypointMq.init(
                  settings("consume", %{
-                   "proxy_user_id" => " 0192F0C4-0000-7000-8000-0000000000AB "
+                   "as_client_id" => " 0192F0C4-0000-7000-8000-0000000000AB "
                  })
                )
 
@@ -274,7 +274,7 @@ defmodule Alternera.Plugins.AnypointMqContractTest do
       assert call.method == "PUT"
       assert call.url == "#{@base}/m-1"
       assert {"authorization", "bearer tok-1"} in call.headers
-      assert opts[:as] == {:proxy_user, @user}
+      assert opts[:as] == {:client, @user}
       assert opts[:redact_credentials?] == true
 
       assert %{

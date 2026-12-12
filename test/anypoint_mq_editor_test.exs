@@ -15,7 +15,7 @@ defmodule Alternera.Plugins.AnypointMqEditorTest do
     "operation" => "consume",
     "direction" => "request",
     "destination" => "orders",
-    "proxy_user_id" => @user,
+    "as_client_id" => @user,
     "targets" => [
       %{"output" => "messages", "to" => %{"in" => "vars", "name" => "msgs"}},
       %{"output" => "status", "to" => %{"in" => "vars", "name" => "st"}}

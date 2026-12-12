@@ -10,7 +10,7 @@ defmodule Alternera.Plugins.AnypointMq.Editor do
       `${input.item.lock_id}`).
     * **Broker URL**, **Organization id** and **Environment id**: blank
       leaves them to a Configuration step (`Editor.ByMatch`).
-    * **Destination** and **Proxy user** (`granted_proxy_users`).
+    * **Destination** and **Client** (`granted_clients`).
     * Publish: **Body** (`source`, `Editor.LocationPicker`, the side's body
       by default), **Message id**, **Message group id**, **Delivery delay**
       and **Properties** rows.
@@ -83,7 +83,7 @@ defmodule Alternera.Plugins.AnypointMq.Editor do
      |> assign_new(:json_paths, fn -> %{} end)
      |> assign_new(:name_hints, fn -> %{} end)
      |> assign_new(:steps_before, fn -> [] end)
-     |> assign_new(:granted_proxy_users, fn -> [] end)}
+     |> assign_new(:granted_clients, fn -> [] end)}
   end
 
   @impl true
@@ -172,8 +172,8 @@ defmodule Alternera.Plugins.AnypointMq.Editor do
       {:field, key} ->
         put_settings(socket, put_text(settings, key, value))
 
-      {:proxy_user, _} ->
-        put_settings(socket, put_text(settings, "proxy_user_id", value))
+      {:client, _} ->
+        put_settings(socket, put_text(settings, "as_client_id", value))
 
       {:property, row, part} ->
         put_settings(socket, put_property(settings, row, part, value))
@@ -194,8 +194,8 @@ defmodule Alternera.Plugins.AnypointMq.Editor do
   # What an input's name says it edits.
   defp field(name, prefix) do
     case String.replace_prefix(name, prefix <> "-mq-", "") do
-      "proxy-user" ->
-        {:proxy_user, nil}
+      "client" ->
+        {:client, nil}
 
       "property-" <> rest ->
         with [row, part] when part in ["name", "value"] <- String.split(rest, "-", parts: 2),
@@ -218,7 +218,7 @@ defmodule Alternera.Plugins.AnypointMq.Editor do
   # publish named: a publish's id is the one it sends, not one it received.
   defp switch(settings, operation) do
     keep =
-      ~w(direction broker_url organization_id environment_id destination proxy_user_id targets) ++
+      ~w(direction broker_url organization_id environment_id destination as_client_id targets) ++
         AnypointMq.operation_keys(operation)
 
     settings
@@ -287,7 +287,7 @@ defmodule Alternera.Plugins.AnypointMq.Editor do
   defp text(value) when is_binary(value), do: value
   defp text(value), do: to_string(value)
 
-  defp proxy_user_options(users, selected) do
+  defp client_options(users, selected) do
     options = Enum.map(users || [], &{&1.display_name, to_string(&1.id)})
 
     # A stored user no longer granted stays shown, so the save names it.
@@ -359,8 +359,7 @@ defmodule Alternera.Plugins.AnypointMq.Editor do
         properties: Map.get(settings, "properties", []),
         when_empty: Map.get(settings, "when_empty", "return"),
         ack: Map.get(settings, "ack", "manual"),
-        proxy_users:
-          proxy_user_options(assigns.granted_proxy_users, Map.get(settings, "proxy_user_id")),
+        clients: client_options(assigns.granted_clients, Map.get(settings, "as_client_id")),
         templates: TemplateSuggestions.for_step(assigns),
         location_hints:
           LocationPicker.hints(assigns.name_hints || %{}, assigns.json_paths || %{}),
@@ -471,42 +470,42 @@ defmodule Alternera.Plugins.AnypointMq.Editor do
 
         <div>
           <label
-            for={"#{@prefix}-mq-proxy-user"}
+            for={"#{@prefix}-mq-client"}
             class="block text-xs font-medium text-gray-700 dark:text-gray-300"
           >
-            Proxy user
+            Client
           </label>
           <select
-            id={"#{@prefix}-mq-proxy-user"}
-            name={"#{@prefix}-mq-proxy-user"}
+            id={"#{@prefix}-mq-client"}
+            name={"#{@prefix}-mq-client"}
             phx-change="change"
             phx-target={@myself}
             disabled={@read_only}
             class={[@select_class, "mt-1 w-full"]}
           >
-            <option value="">Choose a proxy user...</option>
-            {Phoenix.HTML.Form.options_for_select(@proxy_users, @values["proxy_user_id"])}
+            <option value="">Choose a client...</option>
+            {Phoenix.HTML.Form.options_for_select(@clients, @values["as_client_id"])}
           </select>
           <p
-            id={"#{@prefix}-mq-proxy-user-help"}
+            id={"#{@prefix}-mq-client-help"}
             class="mt-1 text-xs text-gray-500 dark:text-gray-300"
           >
-            The calls go out as this user, with the token of the tenant's auth profile for the broker's host: an OAuth2 client credentials profile whose token URL is the broker URL's /authorize.
+            The calls go out as this client, with the token of the tenant's auth profile for the broker's host: an OAuth2 client credentials profile whose token URL is the broker URL's /authorize.
           </p>
           <p
-            :if={error_at(@keyed, ["proxy_user_id"])}
+            :if={error_at(@keyed, ["as_client_id"])}
             role="alert"
             class="mt-1 text-xs font-medium text-red-700 dark:text-red-300"
           >
-            {error_at(@keyed, ["proxy_user_id"])}
+            {error_at(@keyed, ["as_client_id"])}
           </p>
           <p
-            :if={@granted_proxy_users == []}
-            id={"#{@prefix}-mq-no-proxy-users"}
+            :if={@granted_clients == []}
+            id={"#{@prefix}-mq-no-clients"}
             role="note"
             class="mt-1 text-xs text-amber-700 dark:text-amber-300"
           >
-            No proxy user may be acted as yet: a tenant admin grants "Pipelines may act as this user" on a proxy user (Tenant → Proxy users).
+            No client may be acted as yet: a tenant admin grants "Pipelines may act as this client" on a client (Tenant → Clients).
           </p>
         </div>
 
