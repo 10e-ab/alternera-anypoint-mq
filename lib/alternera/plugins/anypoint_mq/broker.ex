@@ -19,7 +19,7 @@ defmodule Alternera.Plugins.AnypointMq.Broker do
   `mq_failure` only when it refused them all.
 
   Each call goes out through `Plugin.Provisional.Outbound` as the step's
-  proxy user, with the `Authorization` the tenant's auth profile for its
+  client, with the `Authorization` the tenant's auth profile for its
   URL gives (`Plugin.Provisional.Credentials.for_call/3`), its recording
   redacted; a `401` drops that token and calls once more with a new one.
   The calls end `call_reserve_ms/1` before the step's own time, so a slow
@@ -63,7 +63,7 @@ defmodule Alternera.Plugins.AnypointMq.Broker do
         %{
           would_call: "#{call.method} #{call.url}",
           operation: opts.operation,
-          as_proxy_user_id: opts.proxy_user_id,
+          as_client_id: opts.as_client_id,
           fingerprint: fingerprint(call, opts),
           call: %{method: call.method, url: call.url}
         }
@@ -435,7 +435,7 @@ defmodule Alternera.Plugins.AnypointMq.Broker do
   @doc """
   The fingerprint of a resolved call: the operation, method, URL (a
   publish's generated id and a consume's polling time, which change from
-  run to run, left out), body and proxy user, so a dry run and the real
+  run to run, left out), body and client, so a dry run and the real
   run of the same call agree.
   """
   @spec fingerprint(map(), map()) :: String.t()
@@ -459,7 +459,7 @@ defmodule Alternera.Plugins.AnypointMq.Broker do
       call.method,
       Outbound.unstamp(url),
       body && Outbound.unstamp(body),
-      opts.proxy_user_id
+      opts.as_client_id
     ])
   end
 
@@ -528,7 +528,7 @@ defmodule Alternera.Plugins.AnypointMq.Broker do
 
         result =
           Outbound.call(context, request,
-            as: {:proxy_user, opts.proxy_user_id},
+            as: {:client, opts.as_client_id},
             timeout_ms: left,
             cap: Map.get(call, :cap, Outbound.max_response_bytes()),
             redact_credentials?: true,

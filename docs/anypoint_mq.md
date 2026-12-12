@@ -43,8 +43,8 @@ properties' values take `${…}` templates, never a secret: they go into
 the call's URL or the message, which the broker keeps and hands to every
 consumer.
 
-The calls go out as the **Proxy user** (`proxy_user_id`): one of the
-tenant's, active, with **Pipelines may act as this user** granted, as for
+The calls go out as the **Client** (`as_client_id`): one of the
+tenant's, active, with **Pipelines may act as this client** granted, as for
 a [Request](plugin-request.md#the-call-goes-through-the-forward-side)
 step. Each call is an exchange of its own, recorded under the step's
 exchange. The step holds no credentials: each call carries the token of
@@ -82,7 +82,7 @@ as JSON.
   configuration:
     operation: publish
     destination: orders
-    proxy_user_id: "0192f0c4-…"
+    as_client_id: "0192f0c4-…"
     properties:
       - name: source
         value: ${path.shop}
@@ -149,7 +149,7 @@ before:
     configuration:
       operation: consume
       destination: orders
-      proxy_user_id: "0192f0c4-…"
+      as_client_id: "0192f0c4-…"
       batch_size: 5
   - id: each
     type: for_each
@@ -165,7 +165,7 @@ before:
         configuration:
           method: POST
           url: https://erp.example.com/orders
-          proxy_user_id: "0192f0c4-…"
+          as_client_id: "0192f0c4-…"
           source:
             in: input
             name: item
@@ -175,7 +175,7 @@ before:
         configuration:
           operation: ack
           destination: orders
-          proxy_user_id: "0192f0c4-…"
+          as_client_id: "0192f0c4-…"
           message_id: ${input.item.message_id}
           lock_id: ${input.item.lock_id}
 ```
@@ -210,7 +210,7 @@ settings name the queue:
 No Configuration step runs for a source, so each is set here. The token
 comes from the tenant's auth profile for the broker's host, as for the
 step ([The broker and its credentials](#the-broker-and-its-credentials)),
-and the calls go out as the trigger's proxy user.
+and the calls go out as the trigger's client.
 
 The trigger polls for as many messages as it has room for, at most ten,
 waits up to 20 seconds for the first (less where the trigger's **Long

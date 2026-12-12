@@ -173,7 +173,7 @@ defmodule Alternera.Plugins.AnypointMqSourceTest do
   end
 
   describe "receive/4" do
-    test "asks for the free slots, the wait and the lock, with the token, as the proxy user" do
+    test "asks for the free slots, the wait and the lock, with the token, as the client" do
       session = open(fn _call -> answer(204, "") end)
       assert Source.receive(session, 4, 20_000, 30_001) == {:ok, []}
 
@@ -189,7 +189,7 @@ defmodule Alternera.Plugins.AnypointMqSourceTest do
              }
 
       assert {"authorization", "bearer tok-1"} = List.keyfind(call.headers, "authorization", 0)
-      assert opts[:as] == {:proxy_user, context.proxy_user_id}
+      assert opts[:as] == {:client, context.as_client_id}
       assert opts[:redact_credentials?] == true
       assert opts[:timeout_ms] == 25_000
       # Room for one of the broker's 10 MB messages, escaped, whatever the batch.

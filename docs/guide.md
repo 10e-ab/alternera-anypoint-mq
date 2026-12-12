@@ -3,8 +3,8 @@ against an Anypoint MQ broker's REST API. "broker_url"
 (https://mq-<region>.anypoint.mulesoft.com/api/v1), "organization_id" and
 "environment_id" are usually set once by a configuration step's plugins
 key (plugins: {anypoint_mq: {...}}) and may hold {{VARS}}; "destination"
-is the queue (or, for publish, a message exchange). "proxy_user_id" is a
-granted proxy user: the calls go out as that user and carry the token of
+is the queue (or, for publish, a message exchange). "as_client_id" is a
+granted client: the calls go out as that client and carry the token of
 the tenant's auth profile for the broker's host, an OAuth2 client
 credentials profile whose token URL is <broker_url>/authorize. No profile
 fails the step auth_failed.

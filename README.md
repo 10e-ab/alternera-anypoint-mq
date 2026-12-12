@@ -12,7 +12,7 @@ pipeline a continuous trigger runs.
 The package builds on the plugin SDK and the editor contract
 ([alternera-sdk](https://github.com/10e-ab/alternera-sdk)) and calls nothing
 of the proxy: the broker call goes through `Plugin.Provisional.Outbound` as
-a proxy user of the tenant, and the auth profile's token through
+a client of the tenant, and the auth profile's token through
 `Plugin.Provisional.Credentials`. Alternera ships it: the proxy depends on
 it and lists `Alternera.Plugins.AnypointMq` among its shipped plugins.
 
